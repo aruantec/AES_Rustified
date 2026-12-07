@@ -66,6 +66,11 @@ pub struct FrameSlot {
     pub h: usize,
     pub rgba: Vec<u8>,
     pub seq: u64,
+    /// Display aspect of the FULL frame for non-square-pixel sources
+    /// (embedded cores whose native resolutions stretch to a fixed
+    /// display shape — PSX modes are all 4:3 CRT). `0.0` = square
+    /// pixels: the frame's pixel aspect IS its display aspect.
+    pub aspect: f32,
     /// Set once when session setup fails (device creation, capture
     /// attach, …) — the session reports it as a launch error.
     /// Written/read only in the cfg(windows) capture path.
@@ -731,3 +736,9 @@ fn gpu_copy(
         Ok(())
     }
 }
+
+/// Real-GPU unit tests serialize through this — concurrent DX12 device
+/// creation/teardown across test threads crashes the harness
+/// (STATUS_ACCESS_VIOLATION at process exit).
+#[cfg(test)]
+pub(crate) static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

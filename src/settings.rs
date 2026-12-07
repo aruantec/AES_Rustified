@@ -523,6 +523,28 @@ pub struct DecompBins {
     pub launcher: String,
 }
 
+/// Clean: JINC2 on 3D surfaces, sharp bilinear on screen-aligned
+/// sprites/text — the default texture filter.
+pub const DEFAULT_TEX_FILTER: u8 = 3;
+
+/// Legacy `TexFilter = true/false` settings files decode to the
+/// mode ints: `true` was an explicit Bilinear choice and survives the
+/// widening; `false` was merely the old default, so it lands on the
+/// current default (Clean) instead of Nearest.
+fn de_tex_filter<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum F {
+        B(bool),
+        N(u8),
+    }
+    Ok(match F::deserialize(d)? {
+        F::B(true) => 1,
+        F::B(false) => DEFAULT_TEX_FILTER,
+        F::N(n) => n.min(3),
+    })
+}
+
 /// Capture presentation options, persisted per emulation section —
 /// mirrors the Rendering tab of Lacrima's RenderOptions overlay.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -560,6 +582,23 @@ pub struct RenderOpts {
     /// aspect) or an explicit ratio ("4:3", "16:9", "21:9", "32:9",
     /// "1:1") that resizes the captured emulator window.
     pub aspect_key: String,
+    /// Embedded-core internal resolution multiplier: 1 = the native
+    /// CPU path, 2/4/6/8 = the host-GPU backend renders primitives at
+    /// that scale (PSX "Internal Resolution" context menu).
+    pub internal_scale: u8,
+    /// Texture filtering inside scaled primitives (the host-GPU
+    /// backend's "Texture Filter" context menu): 0 Nearest,
+    /// 1 Bilinear, 2 JINC2, 3 Clean. Legacy bool values decode false→0,
+    /// true→1.
+    #[serde(deserialize_with = "de_tex_filter")]
+    pub tex_filter: u8,
+    /// TrueColor — unquantized 24-bit output on the host-GPU
+    /// backend: kills the framebuffer's 5-bit banding on gradients
+    /// (the "Color Depth" context menu).
+    pub true_color: bool,
+    /// Sub-pixel vertex positions on the host-GPU prim stream —
+    /// PGXP-style wobble fix (the "Geometry Precision" context menu).
+    pub pgxp: bool,
 }
 
 impl Default for RenderOpts {
@@ -578,6 +617,12 @@ impl Default for RenderOpts {
             tint: [255, 255, 255],
             shader: String::new(),
             aspect_key: "handler".into(),
+            internal_scale: 1,
+            tex_filter: DEFAULT_TEX_FILTER,
+            // 24-bit output is the sane default — the 5-bit
+            // quantization only exists for native fidelity.
+            true_color: true,
+            pgxp: false,
         }
     }
 }
@@ -822,6 +867,21 @@ pub fn save(settings: &Settings) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Clean (JINC2 for 3D, sharp bilinear for text/sprites) is the
+    /// default filter — for fresh settings, and for legacy bool files
+    /// whose `false` only meant "the old default". An explicit legacy
+    /// Bilinear (`true`) and any numeric choice are kept.
+    #[test]
+    fn clean_texture_filter_is_the_default() {
+        assert_eq!(RenderOpts::default().tex_filter, 3);
+        let parse = |j: &str| serde_json::from_str::<RenderOpts>(j).unwrap().tex_filter;
+        assert_eq!(parse(r#"{}"#), 3);
+        assert_eq!(parse(r#"{"TexFilter": false}"#), 3);
+        assert_eq!(parse(r#"{"TexFilter": true}"#), 1);
+        assert_eq!(parse(r#"{"TexFilter": 0}"#), 0);
+        assert_eq!(parse(r#"{"TexFilter": 2}"#), 2);
+    }
 
     /// Volume persists: it round-trips through Settings.json and a
     /// pre-Volume settings file defaults to the knob's 0.8 instead

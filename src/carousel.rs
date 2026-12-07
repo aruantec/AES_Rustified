@@ -185,6 +185,17 @@ pub struct Item {
     pub progress: Option<f32>,
 }
 
+/// Expand/collapse duration of a multi-disc group (grid modes).
+const GROUP_ANIM_SECS: f32 = 0.35;
+
+/// A multi-disc group's expand/collapse in flight: cards travel from
+/// `from` (last painted layout, content space) to their new slots.
+struct GroupAnim {
+    t: f32,
+    from: HashMap<usize, Rect>,
+    key: String,
+}
+
 struct Press {
     start: Pos2,
     last: Pos2,
@@ -262,6 +273,18 @@ struct ItemCommit {
 
 pub struct Carousel {
     items: Vec<Item>,
+    /// Multi-disc group (ROM lists) expanded in place — every other
+    /// group shows as one card (see `visible()`). Collapses as soon as
+    /// the selection leaves it.
+    expanded_group: Option<String>,
+    /// Group expand/collapse requested this frame (the group key) —
+    /// `paint_grid` starts `group_anim` from the last painted layout.
+    group_anim_pending: Option<String>,
+    /// Running expand/collapse layout animation (grid modes).
+    group_anim: Option<GroupAnim>,
+    /// Card rects painted last frame, content space (scroll removed) —
+    /// the "from" layout of the next group animation.
+    last_rects: HashMap<usize, Rect>,
     /// Spring state in index units (also grid "selected" index).
     current: f32,
     target: f32,
@@ -388,6 +411,10 @@ pub struct Carousel {
 impl Carousel {
     pub fn new() -> Self {
         Self {
+            expanded_group: None,
+            group_anim_pending: None,
+            group_anim: None,
+            last_rects: HashMap::new(),
             items: Vec::new(),
             current: 0.0,
             target: 0.0,
@@ -657,6 +684,10 @@ impl Carousel {
     /// Shared post-load reset (spring, selection, drag/menu state)
     /// so `open` and `open_roms` can't drift apart.
     fn reset_view(&mut self) {
+        self.expanded_group = None;
+        self.group_anim_pending = None;
+        self.group_anim = None;
+        self.last_rects.clear();
         self.current = 0.0;
         self.target = 0.0;
         self.velocity = 0.0;
@@ -1060,6 +1091,69 @@ impl Carousel {
         self.reorder_dirty = true;
     }
 
+    /// Reorder by VISIBLE position — the drag-reorder and Shift+arrow
+    /// both work on cards as shown. The cards at `moving` (ascending
+    /// positions) leave and re-enter as one run at `insert` among the
+    /// rest; `items` is rebuilt from that order with each collapsed
+    /// multi-disc group's hidden discs right behind its card. (Positions
+    /// equal item indices only when nothing is grouped — treating them
+    /// as indices dragged/moved the wrong game.) Selection follows the
+    /// moved cards; `primary` indexes `moving`.
+    fn reorder_visible(&mut self, moving: &[usize], primary: usize, insert: usize) {
+        let vis = self.visible("");
+        let moving: Vec<usize> = moving.iter().copied().filter(|&v| v < vis.len()).collect();
+        if moving.is_empty() {
+            return;
+        }
+        let set: std::collections::HashSet<usize> = moving.iter().copied().collect();
+        let pulled: Vec<usize> = moving.iter().map(|&v| vis[v]).collect();
+        let rest: Vec<usize> = vis
+            .iter()
+            .enumerate()
+            .filter(|(v, _)| !set.contains(v))
+            .map(|(_, &i)| i)
+            .collect();
+        let at = insert.min(rest.len());
+        let mut new_vis = rest[..at].to_vec();
+        new_vis.extend(&pulled);
+        new_vis.extend(&rest[at..]);
+        // Hidden discs of a collapsed set ride behind its card.
+        let shown: std::collections::HashSet<usize> = vis.iter().copied().collect();
+        let mut followers: HashMap<usize, Vec<usize>> = HashMap::new();
+        for members in self.disc_groups().values() {
+            if let Some(&head) = members.iter().find(|m| shown.contains(m)) {
+                let hidden: Vec<usize> =
+                    members.iter().copied().filter(|m| !shown.contains(m)).collect();
+                if !hidden.is_empty() {
+                    followers.insert(head, hidden);
+                }
+            }
+        }
+        let mut order = Vec::with_capacity(self.items.len());
+        for &i in &new_vis {
+            order.push(i);
+            if let Some(f) = followers.get(&i) {
+                order.extend(f);
+            }
+        }
+        let placed: std::collections::HashSet<usize> = order.iter().copied().collect();
+        order.extend((0..self.items.len()).filter(|i| !placed.contains(i)));
+        let unchanged = order.iter().enumerate().all(|(k, &i)| k == i);
+        let mut old: Vec<Option<Item>> =
+            std::mem::take(&mut self.items).into_iter().map(Some).collect();
+        self.items = order.iter().map(|&i| old[i].take().unwrap()).collect();
+        let mut new_of = vec![0usize; order.len()];
+        for (k, &i) in order.iter().enumerate() {
+            new_of[i] = k;
+        }
+        self.sel_set = pulled.iter().map(|&i| new_of[i]).collect();
+        self.sel = new_of[pulled[primary.min(pulled.len() - 1)]];
+        self.sel_anchor = self.sel;
+        if !unchanged {
+            self.reorder_dirty = true;
+        }
+    }
+
     /// Reorder `items` to a persisted path order (`settings.library.
     /// item_order`): listed paths take their saved slots in order,
     /// unknown items keep their scan order appended at the end —
@@ -1159,14 +1253,23 @@ impl Carousel {
         if (dx == 0 && dy == 0) || !filter.trim().is_empty() {
             return;
         }
-        let n = self.items.len();
+        // Steps count cards as shown (collapsed disc sets are one).
+        let vis = self.visible("");
+        let n = vis.len();
         if n < 2 {
             return;
         }
+        let Some(sel_v) = vis.iter().position(|&i| i == self.sel) else {
+            return;
+        };
         let indices: Vec<usize> = if self.sel_set.is_empty() {
-            vec![self.sel.min(n - 1)]
+            vec![sel_v]
         } else {
-            self.sel_set.iter().copied().filter(|&i| i < n).collect()
+            vis.iter()
+                .enumerate()
+                .filter(|(_, i)| self.sel_set.contains(i))
+                .map(|(v, _)| v)
+                .collect()
         };
         if indices.is_empty() {
             return;
@@ -1180,29 +1283,14 @@ impl Carousel {
             Mode::Carousel => dx + dy,
             _ => dx + dy * cols as i32,
         };
-        let pr = indices.iter().position(|&i| i == self.sel).unwrap_or(0);
-        // Primary item's landing slot → block start, same formula as
+        let pr = indices.iter().position(|&v| v == sel_v).unwrap_or(0);
+        // Primary card's landing slot → block start, same formula as
         // the drag-commit.
-        let drop_target = (self.sel as i32 + delta).clamp(0, n as i32 - 1) as usize;
-        // Pull the selection out (descending keeps positions valid),
-        // reinsert as a contiguous run.
-        let mut pulled: Vec<Item> = Vec::with_capacity(indices.len());
-        for &i in indices.iter().rev() {
-            pulled.push(self.items.remove(i));
-        }
-        pulled.reverse();
-        let insert = drop_target.saturating_sub(pr).min(self.items.len());
-        let unchanged = indices == (insert..insert + indices.len()).collect::<Vec<_>>();
-        for (j, it) in pulled.into_iter().enumerate() {
-            self.items.insert(insert + j, it);
-        }
-        self.sel = insert + pr;
-        self.sel_set = (insert..insert + indices.len()).collect();
-        self.sel_anchor = insert + pr;
-        self.reveal_visible(self.sel);
-        if !unchanged {
-            self.reorder_dirty = true;
-        }
+        let drop_target = (sel_v as i32 + delta).clamp(0, n as i32 - 1) as usize;
+        let insert = drop_target.saturating_sub(pr).min(n - indices.len());
+        self.reorder_visible(&indices, pr, insert);
+        let pos = self.visible("").iter().position(|&i| i == self.sel).unwrap_or(0);
+        self.reveal_visible(pos);
     }
 
     /// Tab focus-in — scroll the current selection into view (a
@@ -1380,6 +1468,125 @@ impl Carousel {
     /// caller-only `keywords` haystack) AND the caller's `subset`
     /// when one is set (Re/Decomp kind tabs).
     pub(crate) fn visible(&self, filter: &str) -> Vec<usize> {
+        let f = self.visible_flat(filter);
+        let groups = self.disc_groups();
+        if groups.is_empty() {
+            return f;
+        }
+        // Each multi-disc game shows once, at its lowest present disc
+        // (so reordering that card moves the group); the expanded group
+        // lists all its present discs there instead.
+        let shown: std::collections::HashSet<usize> = f.iter().copied().collect();
+        let mut member_of: HashMap<usize, &str> = HashMap::new();
+        for (k, m) in &groups {
+            for &i in m {
+                member_of.insert(i, k.as_str());
+            }
+        }
+        let mut out = Vec::with_capacity(f.len());
+        for &i in &f {
+            let Some(&k) = member_of.get(&i) else {
+                out.push(i);
+                continue;
+            };
+            let present: Vec<usize> =
+                groups[k].iter().copied().filter(|m| shown.contains(m)).collect();
+            if present.first() != Some(&i) {
+                continue;
+            }
+            if self.expanded_group.as_deref() == Some(k) {
+                out.extend(present);
+            } else {
+                out.push(i);
+            }
+        }
+        out
+    }
+
+    /// `(group key, display title, disc number)` for a ROM item named
+    /// as one disc of a set; `None` outside ROM lists.
+    fn disc_info(&self, idx: usize) -> Option<(String, String, u32)> {
+        if !self.rom_mode {
+            return None;
+        }
+        let it = self.items.get(idx)?;
+        let stem = it.path.file_stem()?.to_string_lossy().into_owned();
+        let (base, disc) = crate::disc_group::parse(&stem)?;
+        // A resolved database title reads better than the file stem.
+        let title = crate::disc_group::parse(&it.title)
+            .map(|(b, _)| b)
+            .unwrap_or_else(|| base.clone());
+        Some((crate::disc_group::group_key(&base), title, disc))
+    }
+
+    /// Multi-disc games with 2+ discs in the list: key → item indices
+    /// ordered by disc number.
+    fn disc_groups(&self) -> HashMap<String, Vec<usize>> {
+        let mut g: HashMap<String, Vec<(u32, usize)>> = HashMap::new();
+        if self.rom_mode {
+            for i in 0..self.items.len() {
+                if let Some((k, _, d)) = self.disc_info(i) {
+                    g.entry(k).or_default().push((d, i));
+                }
+            }
+        }
+        g.into_iter()
+            .filter(|(_, v)| v.len() > 1)
+            .map(|(k, mut v)| {
+                v.sort();
+                (k, v.into_iter().map(|(_, i)| i).collect())
+            })
+            .collect()
+    }
+
+    /// For a card standing in for a collapsed group: (key, title,
+    /// member indices by disc).
+    fn collapsed_group(
+        &self,
+        idx: usize,
+        groups: &HashMap<String, Vec<usize>>,
+    ) -> Option<(String, String, Vec<usize>)> {
+        let (k, title, _) = self.disc_info(idx)?;
+        let members = groups.get(&k)?;
+        (self.expanded_group.as_deref() != Some(k.as_str())).then(|| (k, title, members.clone()))
+    }
+
+    /// Enter / activation on a collapsed multi-disc card expands it to
+    /// pick a disc instead of launching disc 1. True when it expanded.
+    pub fn expand_selected_group(&mut self) -> bool {
+        let groups = self.disc_groups();
+        match self.collapsed_group(self.sel, &groups) {
+            Some((k, _, _)) => {
+                self.group_anim_pending = Some(k.clone());
+                self.expanded_group = Some(k);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Collapse the expanded group once the selection lands outside it,
+    /// keeping the selected card's carousel position steady.
+    fn collapse_if_left(&mut self, filter: &str) {
+        let Some(k) = self.expanded_group.clone() else {
+            return;
+        };
+        if self.disc_info(self.sel).map(|d| d.0).as_deref() == Some(k.as_str()) {
+            return;
+        }
+        let before = self.visible(filter).iter().position(|&i| i == self.sel);
+        self.group_anim_pending = Some(k);
+        self.expanded_group = None;
+        let after = self.visible(filter).iter().position(|&i| i == self.sel);
+        if let (Some(b), Some(a)) = (before, after) {
+            let shift = b as f32 - a as f32;
+            self.current -= shift;
+            self.target -= shift;
+        }
+    }
+
+    /// `visible()` before multi-disc grouping.
+    fn visible_flat(&self, filter: &str) -> Vec<usize> {
         let q = filter.trim().to_lowercase();
         self.items
             .iter()
@@ -1654,7 +1861,10 @@ impl Carousel {
         reorderable: bool,
         s: f32,
     ) {
-        let n = self.items.len();
+        // Drag positions are VISIBLE positions (collapsed disc sets
+        // are one card) — never item indices.
+        let vis = self.visible("");
+        let n = vis.len();
         if self
             .item_drag
             .as_ref()
@@ -1679,29 +1889,13 @@ impl Carousel {
             let mut indices = d.indices.clone();
             indices.retain(|&i| i < n);
             if !indices.is_empty() {
-                // Pull the dragged items out (descending indices keep
-                // positions valid), preserving their relative order.
-                let mut pulled: Vec<Item> = Vec::with_capacity(indices.len());
-                for &i in indices.iter().rev() {
-                    pulled.push(self.items.remove(i));
-                }
-                pulled.reverse();
                 let pr = indices.iter().position(|&i| i == d.index).unwrap_or(0);
                 let insert = d
                     .drop_target
                     .min(n - 1)
                     .saturating_sub(pr)
-                    .min(self.items.len());
-                let unchanged = indices == (insert..insert + indices.len()).collect::<Vec<_>>();
-                for (j, it) in pulled.into_iter().enumerate() {
-                    self.items.insert(insert + j, it);
-                }
-                self.sel = insert + pr;
-                self.sel_set = (insert..insert + indices.len()).collect();
-                self.sel_anchor = insert + pr;
-                if !unchanged {
-                    self.reorder_dirty = true;
-                }
+                    .min(n - indices.len());
+                self.reorder_visible(&indices, pr, insert);
             }
             return;
         }
@@ -1735,8 +1929,12 @@ impl Carousel {
             let grab = pr.start - c;
             // Drag set: the selection when the held card is part of
             // it, else just the held card (Lacrima's _draggedIndices).
-            let indices: Vec<usize> = if self.sel_set.contains(&vi) {
-                self.sel_set.iter().copied().filter(|&i| i < n).collect()
+            let indices: Vec<usize> = if self.sel_set.contains(&vis[vi]) {
+                vis.iter()
+                    .enumerate()
+                    .filter(|(_, i)| self.sel_set.contains(i))
+                    .map(|(v, _)| v)
+                    .collect()
             } else {
                 vec![vi]
             };
@@ -1974,6 +2172,14 @@ impl Carousel {
             }
         }
 
+        self.collapse_if_left(filter);
+        // The 3D carousel re-centers by index instead — only the grids
+        // animate a group's expand/collapse.
+        if self.mode == Mode::Carousel {
+            self.group_anim_pending = None;
+            self.group_anim = None;
+            self.last_rects.clear();
+        }
         let visible = self.visible(filter);
         // Reorder permutes `items` by visible position — under a
         // filter that mapping is ambiguous, so the gesture is off.
@@ -2591,9 +2797,20 @@ impl Carousel {
                     };
                     if let Some(vi) = hit {
                         let idx = visible[vi];
-                        // Selection already landed on press — the
-                        // release only navigates / plays.
-                        if resp.double_clicked() {
+                        // A collapsed multi-disc card opens in place on
+                        // click (double-click too) — the player picks a
+                        // disc instead of launching disc 1.
+                        let groups = self.disc_groups();
+                        if let Some((k, _, _)) = self.collapsed_group(idx, &groups) {
+                            self.group_anim_pending = Some(k.clone());
+                            self.expanded_group = Some(k);
+                            if mode == Mode::Carousel {
+                                self.target = (vi as f32).clamp(0.0, max_index);
+                                self.wheel_settle_at = None;
+                            }
+                        } else if resp.double_clicked() {
+                            // Selection already landed on press — the
+                            // release only navigates / plays.
                             // Snap to the item and play it.
                             if mode == Mode::Carousel {
                                 self.current = vi as f32;
@@ -2999,10 +3216,12 @@ impl Carousel {
             db.partial_cmp(&da).unwrap_or(std::cmp::Ordering::Equal)
         });
 
+        let groups = self.disc_groups();
         for vi in order {
             let idx = visible[vi];
             let item = &self.items[idx];
             let marker = item.marker;
+            let discs = self.collapsed_group(idx, &groups).map_or(0, |g| g.2.len());
             let tex = Self::item_tex(row, &ctx, item);
             let ei = self.disp_index(vi);
             let (tx, tz, rot, sc, w, h) = self.item_geo(ei, &tex, cfg, s);
@@ -3074,6 +3293,20 @@ impl Carousel {
                     ),
                 );
             }
+            // Collapsed multi-disc game — the grid's "N discs" pill,
+            // riding the projected top-right corner and the card fade.
+            if discs > 1 {
+                let tr = self.item_corners(tx, tz, rot, sc, center, w, h)[1];
+                let k = s * sc;
+                Self::paint_disc_badge(
+                    &painter,
+                    &ctx,
+                    tr + Vec2::new(-8.0 * k, 8.0 * k),
+                    discs,
+                    k,
+                    base_opacity,
+                );
+            }
 
             // Playing item: pulsing white glow border on the projected
             // quad (DrawProjectedSelectionBorder) — a faint outer halo
@@ -3139,7 +3372,7 @@ impl Carousel {
                 .filter(|&k| k != pr)
                 .chain(std::iter::once(pr))
             {
-                let item = &self.items[d.indices[k]];
+                let item = &self.items[visible[d.indices[k]]];
                 let tex = Self::item_tex(row, &ctx, item);
                 let (w, h) = Self::item_size(&tex, cfg, s);
                 // Drop-glide morph: `center` glides from the float
@@ -3296,8 +3529,12 @@ impl Carousel {
         s: f32,
     ) {
         let item = &self.items[idx];
-        let (title, artist, album) =
-            (item.title.clone(), item.artist.clone(), item.album.clone());
+        let groups = self.disc_groups();
+        let title = self
+            .collapsed_group(idx, &groups)
+            .map(|g| g.1)
+            .unwrap_or_else(|| item.title.clone());
+        let (artist, album) = (item.artist.clone(), item.album.clone());
         let mut y = cy - 52.0 * s;
         let font = FontId::proportional(28.0 * s);
         let color = Color32::WHITE.gamma_multiply(alpha);
@@ -3550,6 +3787,67 @@ impl Carousel {
         let painter = ui.painter().clone().with_clip_rect(rect);
         let pulse = 0.5 + 0.5 * self.pulse.sin();
         let n_items = visible.len();
+        // Multi-disc expand/collapse: every card glides from where it
+        // was painted last frame to its new slot; discs joining slide
+        // out of the group card and fade in, discs leaving slide back
+        // into it and fade out.
+        let groups = self.disc_groups();
+        let dt = ctx.input(|i| i.stable_dt).min(0.1);
+        let axis = if geo.horizontal {
+            Vec2::new(scroll, 0.0)
+        } else {
+            Vec2::new(0.0, scroll)
+        };
+        if let Some(key) = self.group_anim_pending.take() {
+            if self.item_drag.is_none() && !self.last_rects.is_empty() {
+                self.group_anim = Some(GroupAnim {
+                    t: 0.0,
+                    from: std::mem::take(&mut self.last_rects),
+                    key,
+                });
+            }
+        }
+        if let Some(a) = &mut self.group_anim {
+            a.t += dt / GROUP_ANIM_SECS;
+            if a.t >= 1.0 {
+                self.group_anim = None;
+            } else {
+                ctx.request_repaint();
+            }
+        }
+        let anim = self.group_anim.as_ref().map(|a| {
+            let rep = groups.get(&a.key).and_then(|m| m.first()).copied();
+            (ease_in_out_cubic(a.t), rep)
+        });
+        // Where the group card is now — the anchor discs fold into.
+        let rep_now = anim
+            .and_then(|(_, rep)| rep)
+            .and_then(|r| visible.iter().position(|&i| i == r))
+            .and_then(|vi| geo.card_rect(vi, scroll));
+        // Leaving discs (collapse): painted first, beneath the cards.
+        if let (Some(a), Some((e, _)), Some(to)) = (&self.group_anim, anim, rep_now) {
+            let shown: std::collections::HashSet<usize> = visible.iter().copied().collect();
+            let mut leaving: Vec<(usize, Rect)> = a
+                .from
+                .iter()
+                .filter(|(i, _)| !shown.contains(i))
+                .filter(|(i, _)| groups.get(&a.key).is_some_and(|m| m.contains(i)))
+                .map(|(&i, &r)| (i, r))
+                .collect();
+            leaving.sort_by_key(|(i, _)| std::cmp::Reverse(*i));
+            for (i, from) in leaving {
+                let card = lerp_rect(from.translate(-axis), to, e);
+                if card.intersects(rect) {
+                    let item = &self.items[i];
+                    let tex = Self::item_tex(row, &ctx, item);
+                    Self::paint_card(
+                        &painter, &ctx, card, item, &item.title, 0, &tex, false, false, pulse,
+                        false, alpha * (1.0 - e), s,
+                    );
+                }
+            }
+        }
+        let mut painted: HashMap<usize, Rect> = HashMap::new();
 
         // Drop hole — the slots the dragged block would land in.
         if let Some(d) = &self.item_drag {
@@ -3589,18 +3887,59 @@ impl Carousel {
             let Some(mut card) = geo.card_rect(vi, scroll) else {
                 continue;
             };
+            let mut card_alpha = alpha;
+            // A card whose new slot is far away (wrapping to another
+            // row) cross-fades in place instead of flying across the
+            // grid: the old spot fades out shrinking slightly, the new
+            // one fades in growing back. Applies to group expand/collapse
+            // and to the neighbors a drag pushes aside.
+            let mut leaving_copy: Option<(Rect, f32)> = None;
+            let card_size = Vec2::new(geo.card_w, geo.card_h);
             // Neighbors ease toward the slots the block vacated.
             if let Some(d) = &self.item_drag {
                 let disp = Self::display_slot(vi, &d.indices, Self::block_start(d, n_items));
                 let t = d.swap.get(&vi).copied().unwrap_or(0.0);
                 if t > 0.001 && disp != vi {
                     if let Some(to) = geo.card_rect(disp, scroll) {
-                        card = Rect::from_min_max(
-                            lerp_pos(card.min, to.min, t),
-                            lerp_pos(card.max, to.max, t),
-                        );
+                        if is_far_move(card, to, card_size, geo.spacing) {
+                            leaving_copy =
+                                Some((scale_rect(card, 1.0 - 0.08 * t), alpha * (1.0 - t)));
+                            card = scale_rect(to, 0.92 + 0.08 * t);
+                            card_alpha = alpha * t;
+                        } else {
+                            card = lerp_rect(card, to, t);
+                        }
                     }
                 }
+            }
+            if let (Some(a), Some((e, rep))) = (&self.group_anim, anim) {
+                match a.from.get(&idx) {
+                    Some(from) => {
+                        let from = from.translate(-axis);
+                        if is_far_move(from, card, card_size, geo.spacing)
+                        {
+                            leaving_copy = Some((scale_rect(from, 1.0 - 0.08 * e), alpha * (1.0 - e)));
+                            card = scale_rect(card, 0.92 + 0.08 * e);
+                            card_alpha = alpha * e;
+                        } else {
+                            card = lerp_rect(from, card, e);
+                        }
+                    }
+                    // Joining disc: out of the group card's old spot.
+                    None => {
+                        if let Some(from) = rep.and_then(|r| a.from.get(&r)) {
+                            card = lerp_rect(from.translate(-axis), card, e);
+                            card_alpha = alpha * e;
+                        }
+                    }
+                }
+            }
+            painted.insert(idx, card.translate(axis));
+            if let Some((out, a_out)) = leaving_copy.filter(|(r, a)| *a > 0.01 && r.intersects(rect)) {
+                self.paint_grid_card(
+                    &painter, &ctx, row, &groups, out, vi, idx, playing_vidx, loading_vidx, pulse,
+                    a_out, s,
+                );
             }
             if !card.intersects(rect) {
                 continue;
@@ -3626,22 +3965,12 @@ impl Carousel {
                     Color32::BLACK.gamma_multiply(0.3 * pe * alpha),
                 );
             }
-            let item = &self.items[idx];
-            let tex = Self::item_tex(row, &ctx, item);
-            Self::paint_card(
-                &painter,
-                &ctx,
-                card,
-                item,
-                &tex,
-                Some(vi) == playing_vidx,
-                Some(vi) == loading_vidx,
-                pulse,
-                self.sel_set.contains(&idx),
-                alpha,
-                s,
+            self.paint_grid_card(
+                &painter, &ctx, row, &groups, card, vi, idx, playing_vidx, loading_vidx, pulse,
+                card_alpha, s,
             );
         }
+        self.last_rects = painted;
 
         // The held card floats on top, glued to the pointer — a
         // dragged selection paints as its glued block, non-primary
@@ -3666,7 +3995,7 @@ impl Carousel {
                 .filter(|&k| k != pr)
                 .chain(std::iter::once(pr))
             {
-                let item = &self.items[d.indices[k]];
+                let item = &self.items[visible[d.indices[k]]];
                 let tex = Self::item_tex(row, &ctx, item);
                 let card =
                     Rect::from_center_size(centers[k], Vec2::new(geo.card_w, geo.card_h) * sc);
@@ -3682,6 +4011,8 @@ impl Carousel {
                     &ctx,
                     card,
                     item,
+                    &item.title,
+                    0,
                     &tex,
                     false,
                     false,
@@ -3694,6 +4025,137 @@ impl Carousel {
         }
     }
 
+    /// One slotted grid card plus, for a collapsed multi-disc game, its
+    /// disc stack behind it and the group title/badge.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_grid_card(
+        &self,
+        painter: &egui::Painter,
+        ctx: &egui::Context,
+        row: &mut AlbumRow,
+        groups: &HashMap<String, Vec<usize>>,
+        card: Rect,
+        vi: usize,
+        idx: usize,
+        playing_vidx: Option<usize>,
+        loading_vidx: Option<usize>,
+        pulse: f32,
+        alpha: f32,
+        s: f32,
+    ) {
+        let item = &self.items[idx];
+        let group = self.collapsed_group(idx, groups);
+        if let Some((_, _, members)) = &group {
+            let texs: Vec<egui::TextureHandle> = members
+                .iter()
+                .filter(|&&m| m != idx)
+                .take(3)
+                .map(|&m| Self::item_tex(row, ctx, &self.items[m]))
+                .collect();
+            Self::paint_disc_stack(painter, card, &texs, alpha, s);
+        }
+        let tex = Self::item_tex(row, ctx, item);
+        let (title, discs) = match &group {
+            Some((_, t, m)) => (t.as_str(), m.len()),
+            None => (item.title.as_str(), 0),
+        };
+        Self::paint_card(
+            painter,
+            ctx,
+            card,
+            item,
+            title,
+            discs,
+            &tex,
+            Some(vi) == playing_vidx,
+            Some(vi) == loading_vidx,
+            pulse,
+            self.sel_set.contains(&idx),
+            alpha,
+            s,
+        );
+    }
+
+    /// "N discs" pill for a collapsed multi-disc game, its top-right
+    /// corner at `anchor`; `k` scales it (grid: UI scale, carousel:
+    /// UI scale × the item's perspective scale).
+    fn paint_disc_badge(
+        painter: &egui::Painter,
+        ctx: &egui::Context,
+        anchor: Pos2,
+        discs: usize,
+        k: f32,
+        alpha: f32,
+    ) {
+        let galley = ctx.fonts_mut(|f| {
+            f.layout_no_wrap(
+                format!("{discs} discs"),
+                FontId::proportional((11.5 * k).max(6.0)),
+                Color32::WHITE,
+            )
+        });
+        let pad = Vec2::new(7.0 * k, 3.0 * k);
+        let size = galley.size() + pad * 2.0;
+        let pill = Rect::from_min_size(Pos2::new(anchor.x - size.x, anchor.y), size);
+        painter.rect_filled(pill, size.y * 0.5, Color32::BLACK.gamma_multiply(0.72 * alpha));
+        painter.galley(pill.min + pad, galley, Color32::WHITE.gamma_multiply(0.95 * alpha));
+    }
+
+    /// Fill-crop `tex` into `rect` (two-triangle uv mesh).
+    fn fill_crop_mesh(rect: Rect, tex: &egui::TextureHandle, color: Color32) -> Mesh {
+        let (tw, th) = (tex.size()[0] as f32, tex.size()[1] as f32);
+        let fill = (rect.width() / tw).max(rect.height() / th);
+        let wr = rect.width() / fill / tw;
+        let hr = rect.height() / fill / th;
+        let u0 = (1.0 - wr) * 0.5;
+        let v0 = (1.0 - hr) * 0.5;
+        let mut mesh = Mesh::with_texture(tex.id());
+        for (px, uvx) in [(rect.min.x, u0), (rect.max.x, u0 + wr)] {
+            for (py, uvy) in [(rect.min.y, v0), (rect.max.y, v0 + hr)] {
+                mesh.vertices.push(Vertex {
+                    pos: Pos2::new(px, py),
+                    uv: Pos2::new(uvx, uvy),
+                    color,
+                });
+            }
+        }
+        mesh.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
+        mesh
+    }
+
+    /// A collapsed multi-disc game's other discs, stacked behind its
+    /// card (farthest first): a sliver past the top-right edge so the
+    /// card reads as a set.
+    fn paint_disc_stack(
+        painter: &egui::Painter,
+        card: Rect,
+        texs: &[egui::TextureHandle],
+        alpha: f32,
+        s: f32,
+    ) {
+        for (k, tex) in texs.iter().enumerate().rev() {
+            let d = (k + 1) as f32;
+            let off = Vec2::new(d * 6.0 * s, -d * 4.0 * s);
+            let layer = Rect::from_center_size(card.center() + off, card.size() * (1.0 - 0.05 * d));
+            painter.rect_filled(
+                layer.translate(Vec2::new(0.0, 6.0 * s)),
+                CARD_RADIUS * s,
+                Color32::BLACK.gamma_multiply(0.35 * alpha),
+            );
+            painter.rect_filled(
+                layer,
+                CARD_RADIUS * s,
+                Color32::from_rgb(0x1E, 0x1E, 0x1E).gamma_multiply(alpha),
+            );
+            let shade = (255.0 * (1.0 - 0.22 * d)) as u8;
+            painter.with_clip_rect(layer.shrink(0.5)).add(Shape::mesh(Self::fill_crop_mesh(
+                layer,
+                tex,
+                Color32::from_gray(shade).gamma_multiply(alpha),
+            )));
+        }
+    }
+
     /// One grid card — rounded frame, fill-cropped cover, gradient
     /// title strip, wrapped title text, selected/playing accents.
     /// Used for slotted cards and the floating drag card alike.
@@ -3703,6 +4165,8 @@ impl Carousel {
         ctx: &egui::Context,
         card: Rect,
         item: &Item,
+        title: &str,
+        discs: usize,
         tex: &egui::TextureHandle,
         playing: bool,
         loading: bool,
@@ -3722,26 +4186,11 @@ impl Carousel {
             Color32::from_rgb(0x1E, 0x1E, 0x1E).gamma_multiply(alpha),
         ));
         let clip = painter.with_clip_rect(card.shrink(0.5));
-        // Cover: fill-crop via a two-triangle uv mesh.
-        let (tw, th) = (tex.size()[0] as f32, tex.size()[1] as f32);
-        let fill = (cover.width() / tw).max(cover.height() / th);
-        let wr = cover.width() / fill / tw;
-        let hr = cover.height() / fill / th;
-        let u0 = (1.0 - wr) * 0.5;
-        let v0 = (1.0 - hr) * 0.5;
-        let mut mesh = Mesh::with_texture(tex.id());
-        let col = Color32::from_white_alpha((alpha * 255.0) as u8);
-        for (px, uvx) in [(cover.min.x, u0), (cover.max.x, u0 + wr)] {
-            for (py, uvy) in [(cover.min.y, v0), (cover.max.y, v0 + hr)] {
-                mesh.vertices.push(Vertex {
-                    pos: Pos2::new(px, py),
-                    uv: Pos2::new(uvx, uvy),
-                    color: col,
-                });
-            }
-        }
-        mesh.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
-        clip.add(Shape::mesh(mesh));
+        clip.add(Shape::mesh(Self::fill_crop_mesh(
+            cover,
+            tex,
+            Color32::from_white_alpha((alpha * 255.0) as u8),
+        )));
         // Title strip: black gradient over the cover tail.
         let trect = Rect::from_min_max(Pos2::new(card.min.x, cover.max.y), card.max);
         let mut gm = Mesh::default();
@@ -3771,7 +4220,7 @@ impl Carousel {
         // PLACEHOLDER so each galley() call's color wins — an explicit
         // white here would ignore the alpha fade.
         let mut job = crate::emoji::rich_job(
-            &item.title,
+            title,
             egui::text::TextFormat::simple(font.clone(), Color32::PLACEHOLDER),
         );
         job.wrap = egui::text::TextWrapping {
@@ -3847,6 +4296,17 @@ impl Carousel {
                     1.2 * s.max(1.0),
                     Color32::BLACK.gamma_multiply(0.5 * alpha),
                 ),
+            );
+        }
+        // Collapsed multi-disc game — "N discs" pill, top-right.
+        if discs > 1 {
+            Self::paint_disc_badge(
+                painter,
+                ctx,
+                Pos2::new(card.max.x - 8.0 * s, card.min.y + 8.0 * s),
+                discs,
+                s,
+                alpha,
             );
         }
         // Download progress — a thin strip along the card's bottom.
@@ -4100,6 +4560,35 @@ fn ease_out_cubic(t: f32) -> f32 {
 }
 
 /// Point lerp — drag cards ease along the line between slots.
+fn ease_in_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) * 0.5
+    }
+}
+
+/// A diagonal jump past the neighboring slots — a row wrap. Straight
+/// moves (along one row or one column, any length) read as a clean
+/// slide and keep gliding; only these cross the grid "flying".
+fn is_far_move(from: Rect, to: Rect, card: Vec2, spacing: f32) -> bool {
+    let d = to.center() - from.center();
+    if d.x.abs() < 1.0 || d.y.abs() < 1.0 {
+        return false;
+    }
+    let pitch = (card + Vec2::splat(spacing)).length();
+    d.length() > pitch * 1.5
+}
+
+fn scale_rect(r: Rect, k: f32) -> Rect {
+    Rect::from_center_size(r.center(), r.size() * k)
+}
+
+fn lerp_rect(a: Rect, b: Rect, t: f32) -> Rect {
+    Rect::from_min_max(lerp_pos(a.min, b.min, t), lerp_pos(a.max, b.max, t))
+}
+
 fn lerp_pos(a: Pos2, b: Pos2, t: f32) -> Pos2 {
     a + (b - a) * t
 }
@@ -4218,6 +4707,147 @@ mod tests {
 
     /// Select-on-press semantics: plain press singles, Shift extends
     /// from the anchor, Ctrl toggles — all applied on mouse-down.
+    /// Multi-disc games show as one card (lowest disc, title without
+    /// the disc tag) until activated; then every disc lists in place,
+    /// and moving the selection outside collapses the set again.
+    /// Music lists never group.
+    #[test]
+    fn multi_disc_games_group_expand_and_collapse() {
+        let names = [
+            "Final Fantasy VIII (USA) (Disc 1)",
+            "Galerians (USA) (Disc 2)",
+            "Galerians (USA) (Disc 1)",
+            "Galerians (USA) (Disc 3)",
+            "Gran Turismo 2 (USA)",
+        ];
+        let mut c = Carousel::new();
+        c.rom_mode = true;
+        c.items = names
+            .iter()
+            .map(|n| Carousel::rom_item(PathBuf::from(format!("{n}.cue")), &|_| None, &None, "PSX"))
+            .collect();
+        // FF8 alone (one disc in the list) stays a normal card; the
+        // three Galerians collapse onto disc 1 (index 2).
+        assert_eq!(c.visible(""), vec![0, 2, 4]);
+        let groups = c.disc_groups();
+        let (_, title, members) = c.collapsed_group(2, &groups).expect("collapsed");
+        assert_eq!(title, "Galerians (USA)");
+        assert_eq!(members, vec![2, 1, 3], "members ordered by disc");
+        // Activating the collapsed card expands instead of playing —
+        // and queues the grid's expand animation.
+        c.sel = 2;
+        assert!(c.expand_selected_group());
+        assert_eq!(c.group_anim_pending.take().as_deref(), Some("galerians (usa)"));
+        assert_eq!(c.visible(""), vec![0, 2, 1, 3, 4]);
+        assert!(c.collapsed_group(2, &c.disc_groups()).is_none());
+        // Picking another disc keeps it open...
+        c.sel = 3;
+        c.collapse_if_left("");
+        assert_eq!(c.visible("").len(), 5);
+        // ...selecting outside the set closes it.
+        c.sel = 4;
+        c.collapse_if_left("");
+        assert_eq!(c.visible(""), vec![0, 2, 4]);
+        assert!(c.group_anim_pending.is_some(), "collapse animates too");
+        assert!(!c.expand_selected_group(), "Gran Turismo is not a set");
+        // Music albums with "Disc" in names never group.
+        c.rom_mode = false;
+        assert_eq!(c.visible(""), vec![0, 1, 2, 3, 4]);
+    }
+
+    /// Reordering works on cards as SHOWN: with a collapsed disc set
+    /// in the list, visible positions are not item indices — the drag
+    /// used to lift/draw/move `items[position]`, i.e. the wrong game.
+    #[test]
+    fn reorder_with_collapsed_set_moves_the_right_cards() {
+        let names = [
+            "Final Fantasy VIII (Disc 1)",
+            "Galerians (Disc 2)",
+            "Galerians (Disc 1)",
+            "Galerians (Disc 3)",
+            "Gran Turismo 2",
+        ];
+        let mk = || {
+            let mut c = Carousel::new();
+            c.rom_mode = true;
+            c.items = names
+                .iter()
+                .map(|n| Carousel::rom_item(PathBuf::from(format!("{n}.cue")), &|_| None, &None, "PSX"))
+                .collect();
+            c
+        };
+        let titles = |c: &Carousel| c.items.iter().map(|i| i.title.clone()).collect::<Vec<_>>();
+        // Shown: FF8, Galerians (set), GT2. Drag GT2 (position 2) first.
+        let mut c = mk();
+        c.reorder_visible(&[2], 0, 0);
+        assert_eq!(
+            titles(&c),
+            [
+                "Gran Turismo 2",
+                "Final Fantasy VIII (Disc 1)",
+                "Galerians (Disc 1)",
+                "Galerians (Disc 2)",
+                "Galerians (Disc 3)",
+            ]
+        );
+        assert_eq!(c.items[c.sel].title, "Gran Turismo 2", "selection follows");
+        // Dragging the set card moves every disc, kept together.
+        let mut c = mk();
+        c.reorder_visible(&[1], 0, 2);
+        assert_eq!(
+            titles(&c),
+            [
+                "Final Fantasy VIII (Disc 1)",
+                "Gran Turismo 2",
+                "Galerians (Disc 1)",
+                "Galerians (Disc 2)",
+                "Galerians (Disc 3)",
+            ]
+        );
+        assert_eq!(c.visible("").len(), 3, "still one card for the set");
+        // Shift+Right on FF8 steps over the set as ONE card.
+        let mut c = mk();
+        c.sel = 0;
+        c.sel_set = BTreeSet::from([0]);
+        c.move_selection("", 1, 0);
+        let shown: Vec<String> = c.visible("").iter().map(|&i| c.items[i].title.clone()).collect();
+        assert_eq!(shown, ["Galerians (Disc 1)", "Final Fantasy VIII (Disc 1)", "Gran Turismo 2"]);
+    }
+
+    /// Row wraps (diagonal jumps) cross-fade; straight slides and steps
+    /// to neighboring slots keep the glide.
+    #[test]
+    fn row_wrap_moves_are_far_neighbor_steps_are_not() {
+        let card = Vec2::new(300.0, 400.0);
+        let sp = 20.0;
+        let at = |col: f32, row: f32| {
+            Rect::from_min_size(Pos2::new(col * 320.0, row * 420.0), card)
+        };
+        assert!(!is_far_move(at(3.0, 0.0), at(4.0, 0.0), card, sp), "one slot right");
+        assert!(!is_far_move(at(3.0, 0.0), at(3.0, 1.0), card, sp), "one slot down");
+        assert!(!is_far_move(at(3.0, 0.0), at(2.0, 1.0), card, sp), "diagonal neighbor");
+        // End of row 1 → start of row 2 (the Mortal Kombat jump).
+        assert!(is_far_move(at(6.0, 0.0), at(0.0, 1.0), card, sp));
+        // Straight slides never cross-fade, however long (4-disc set).
+        assert!(!is_far_move(at(0.0, 0.0), at(3.0, 0.0), card, sp), "three slots along a row");
+        assert!(!is_far_move(at(0.0, 0.0), at(0.0, 3.0), card, sp), "down a column");
+    }
+
+    /// The expand/collapse glide eases in and out and lands exactly.
+    #[test]
+    fn group_anim_curve_and_rect_lerp() {
+        assert_eq!(ease_in_out_cubic(0.0), 0.0);
+        assert_eq!(ease_in_out_cubic(1.0), 1.0);
+        assert!((ease_in_out_cubic(0.5) - 0.5).abs() < 1e-6);
+        assert!(ease_in_out_cubic(0.1) < 0.1, "starts gently");
+        assert!(ease_in_out_cubic(0.9) > 0.9, "settles gently");
+        let a = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(10.0, 10.0));
+        let b = Rect::from_min_size(Pos2::new(100.0, 50.0), Vec2::new(10.0, 10.0));
+        assert_eq!(lerp_rect(a, b, 0.0), a);
+        assert_eq!(lerp_rect(a, b, 1.0), b);
+        assert_eq!(lerp_rect(a, b, 0.5).min, Pos2::new(50.0, 25.0));
+    }
+
     #[test]
     fn select_vi_covers_plain_shift_ctrl() {
         let mut c = Carousel::new();

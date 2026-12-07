@@ -3306,6 +3306,7 @@ fn draw_capture(
             view.render.stretch,
             view.fx.pillar_cur,
             crate::emulation::aspect_ratio_of(&view.render.aspect_key),
+            0.0,
         );
         let uv = cu.map(|sub| crate::emulation::uv_in_frame(sub, uv0)).unwrap_or(uv0);
         let seq = view.frame_seq;
@@ -3547,6 +3548,7 @@ fn draw_capture(
             view.render.stretch,
             pillar,
             crate::emulation::aspect_ratio_of(&view.render.aspect_key),
+            0.0,
         );
         let uv = cu.map(|sub| crate::emulation::uv_in_frame(sub, uv0)).unwrap_or(uv0);
         view.client_uv = cu;

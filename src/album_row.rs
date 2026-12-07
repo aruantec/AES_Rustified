@@ -1581,18 +1581,29 @@ impl AlbumRow {
                         Pos2::new(base.min.x, base.min.y + cover_h),
                         base.max,
                     );
+                    // Looks exactly like the painted title: same font,
+                    // white, centered on the title band — no box, no
+                    // focus ring; only the caret/selection show that
+                    // it is editing. (The default framed, left-aligned
+                    // TextEdit read as a different widget.)
+                    let font = FontId::proportional(18.0 * self.scale);
+                    let line_h = font.size * 1.4;
                     let edit_rect = Rect::from_center_size(
                         title_rect.center(),
                         Vec2::new(
-                            (title_rect.width() - 12.0 * scale).max(48.0),
-                            26.0 * scale,
+                            (title_rect.width() - 16.0 * self.scale).max(48.0),
+                            line_h,
                         ),
                     );
                     let r = ui.put(
                         edit_rect,
                         egui::TextEdit::singleline(&mut self.edit_text)
-                            .font(FontId::proportional(18.0 * scale))
-                            .text_color(Color32::WHITE),
+                            .font(font)
+                            .text_color(Color32::WHITE)
+                            .align(egui::Align2::CENTER_CENTER)
+                            .desired_width(edit_rect.width())
+                            .frame(egui::Frame::NONE)
+                            .margin(egui::Margin::ZERO),
                     );
                     if !self.edit_armed {
                         // Focus once with the whole title selected —

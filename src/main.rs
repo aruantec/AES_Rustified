@@ -4,6 +4,7 @@ mod album_row;
 mod apl;
 mod audio;
 mod carousel;
+mod disc_group;
 mod edge_border;
 mod emoji;
 mod emulation;
@@ -20,6 +21,7 @@ mod paint;
 mod particles;
 mod search_pill;
 mod settings;
+mod taskbar;
 mod shadertoy;
 mod shared_tex;
 mod spectrum_bar;
@@ -768,6 +770,9 @@ struct ModeSwitch {
 }
 
 struct AesRustApp {
+    /// SMTC (global media keys + system flyout) and the taskbar
+    /// button's thumbnail toolbar / song progress bar.
+    media: taskbar::Media,
     icons: icons::MenuIcons,
     menu_scales: [f32; 4],
     centered: bool,
@@ -1784,6 +1789,90 @@ fn app_font_definitions() -> egui::FontDefinitions {
 }
 
 impl AesRustApp {
+    /// One shell media command (SMTC button / media key / taskbar
+    /// thumbnail button) — the transport's semantics: toggle when a
+    /// track is loaded, else the play-fallback ladder; previous restarts
+    /// a track past 3 s, otherwise walks back; RepeatAll wraps.
+    fn apply_media_cmd(&mut self, cmd: taskbar::MediaCmd) {
+        use taskbar::MediaCmd as C;
+        let state = self.player.as_ref().map(|p| p.state());
+        let loaded = matches!(
+            state,
+            Some(audio::PlayerState::Playing | audio::PlayerState::Paused)
+        );
+        match cmd {
+            C::PlayPause | C::Play | C::Pause if loaded => {
+                let p = self.player.as_ref().unwrap();
+                match (cmd, state) {
+                    (C::Play, Some(audio::PlayerState::Paused)) => p.resume(),
+                    (C::Pause, Some(audio::PlayerState::Playing)) => p.pause(),
+                    (C::PlayPause, _) => p.toggle(),
+                    _ => {}
+                }
+            }
+            C::PlayPause | C::Play => {
+                match play_fallback(&self.carousel, &self.album_row, &self.albums) {
+                    Some(PlayFallback::Track(t)) => self.pending_play.push(t),
+                    // Opening an album is a UI-side flow.
+                    _ => self.transport.request_play(),
+                }
+            }
+            C::Pause => {}
+            C::Stop => {
+                if let Some(p) = self.player.as_ref() {
+                    p.stop();
+                }
+            }
+            C::Next | C::Prev => {
+                let wrap = self.transport.repeat == transport::RepeatMode::All;
+                let Some(cur) = self.playing_track.clone() else {
+                    return;
+                };
+                let restart = cmd == C::Prev
+                    && self
+                        .player
+                        .as_ref()
+                        .is_some_and(|p| p.position().as_secs_f64() > 3.0);
+                if restart {
+                    if let Some(p) = self.player.as_ref() {
+                        p.seek(0.0);
+                    }
+                } else if let Some(t) =
+                    self.carousel.step_path(&cur, if cmd == C::Next { 1 } else { -1 }, wrap)
+                {
+                    self.pending_play.push(t);
+                }
+            }
+        }
+    }
+
+    /// What the shell shows: status, the playing track's title/artist/
+    /// album, and position for the taskbar bar and flyout timeline.
+    fn now_playing(&self) -> taskbar::NowPlaying {
+        let status = match self.player.as_ref().map(|p| p.state()) {
+            Some(audio::PlayerState::Playing) => taskbar::Status::Playing,
+            Some(audio::PlayerState::Paused) => taskbar::Status::Paused,
+            _ => taskbar::Status::Stopped,
+        };
+        let (title, artist, album) = match (&self.playing_track, status) {
+            (Some(t), s) if s != taskbar::Status::Stopped => self.carousel.display_for(t),
+            _ => Default::default(),
+        };
+        let (position, duration) = self
+            .player
+            .as_ref()
+            .map(|p| (p.position().as_secs_f64(), p.duration().as_secs_f64()))
+            .unwrap_or((0.0, 0.0));
+        taskbar::NowPlaying {
+            status,
+            title,
+            artist,
+            album,
+            position,
+            duration,
+        }
+    }
+
     fn new(cc: &eframe::CreationContext<'_>, mut settings: settings::Settings) -> Self {
         // Migrate a persisted absolute ScaleFactor into the manual
         // offset: effective = monitor DPI base x manual. A factor that
@@ -1959,6 +2048,7 @@ impl AesRustApp {
             settings_open: false,
             settings_tab: 0,
             last_save: std::time::Instant::now(),
+            media: taskbar::Media::install(cc),
             albums: initial_albums,
             album_row: album_row::AlbumRow::new(),
             player: None,
@@ -2579,7 +2669,14 @@ impl eframe::App for AesRustApp {
     /// auto-advance, stream resolves and queued plays can run that
     /// still works while hidden.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Media keys / flyout / taskbar buttons — applied here so they
+        // work while minimized (eframe skips ui() then).
+        for cmd in self.media.take_commands() {
+            self.apply_media_cmd(cmd);
+        }
         self.tick_playback(ctx);
+        let np = self.now_playing();
+        self.media.update(&np);
         fs_inflate_tick(ctx, std::time::Instant::now());
 
         // Startup self-update check — a newer stable release opens the
@@ -4356,7 +4453,10 @@ impl AesRustApp {
                                 // Play route: the running game swaps
                                 // back to the capture, a different one
                                 // queues behind the session's close.
-                                if let Some(game) = emu.cards.primary_path() {
+                                // A collapsed multi-disc card opens to
+                                // pick a disc first.
+                                if emu.cards.expand_selected_group() {
+                                } else if let Some(game) = emu.cards.primary_path() {
                                     emu.play_card(&game, &settings.emulation);
                                 }
                             }
@@ -6955,9 +7055,10 @@ fn music_view(
     }
 
     let mut step = transport.ui(ui, band, player, alpha, interactive, accent, s);
-    // Keyboard media buttons map onto the transport buttons (only
-    // while our window is focused — VK_MEDIA_* are global-visible).
-    if ui.ctx().input(|i| i.viewport().focused.unwrap_or(false)) {
+    // Fallback only: SMTC normally owns the media keys (global, works
+    // unfocused/minimized — see `taskbar`); polling as well would fire
+    // every press twice. Without SMTC, keys work while focused.
+    if !taskbar::smtc_active() && ui.ctx().input(|i| i.viewport().focused.unwrap_or(false)) {
         media_key_events(|k| match k {
             MediaKey::PlayPause => {
                 match player {
@@ -8761,23 +8862,18 @@ fn ui_tab_audio(ui: &mut egui::Ui, panel: Rect, t: f32, settings: &mut settings:
         Pos2::new(x + 210.0 * s, y - 14.0 * s),
         Vec2::new(80.0 * s, 28.0 * s),
     );
-    let mut tui = cui.new_child(
-        UiBuilder::new()
-            .max_rect(box_rect)
-            .layout(Layout::left_to_right(Align::Center)),
-    );
-    tui.set_opacity(t);
-    let r = tui.add(
-        egui::TextEdit::singleline(&mut text)
-            .desired_width(80.0 * s)
-            .font(FontId::proportional(15.0 * s)),
-    );
     // Lacrima's TextBox look: a rounded outline around the field.
-    painter.rect_stroke(
+    let r = settings_text_box(
+        &mut cui,
+        &painter,
         box_rect,
-        CornerRadius::same(4),
-        Stroke::new(1.0, Color32::from_gray(150).gamma_multiply(t)),
-        StrokeKind::Outside,
+        &mut text,
+        None,
+        FontId::proportional(15.0 * s),
+        None,
+        Color32::from_gray(150),
+        t,
+        s,
     );
     if r.changed() {
         // DigitOnlyBehavior — non-digits never stick.
@@ -9671,6 +9767,58 @@ fn title_button(ui: &mut egui::Ui, kind: TitleButton, scale: f32) -> egui::Respo
 /// label, hover/press feedback; Lacrima's themed Buttons use
 /// `Padding="15,8"`. Returns (clicked, width) so callers can advance
 /// a left-to-right row.
+/// Lacrima's settings TextBox: ONE painted frame (fill + outline)
+/// with a frameless TextEdit inside, text vertically centered and
+/// inset. The TextEdit's own default frame (taller than the row with
+/// its margin) used to overlap the painted box — a doubled, offset
+/// outline that spilled into the button row below — and the box was
+/// painted after the text, dimming it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn settings_text_box(
+    cui: &mut egui::Ui,
+    painter: &egui::Painter,
+    rect: Rect,
+    text: &mut String,
+    hint: Option<&str>,
+    font: egui::FontId,
+    fill: Option<Color32>,
+    outline: Color32,
+    t: f32,
+    s: f32,
+) -> egui::Response {
+    if let Some(f) = fill {
+        painter.rect_filled(rect, egui::CornerRadius::same(4), f.gamma_multiply(t));
+    }
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::same(4),
+        egui::Stroke::new(1.0, outline.gamma_multiply(t)),
+        egui::StrokeKind::Outside,
+    );
+    // Text-height row centered in the box (the search_pill pattern —
+    // a full-height child leaves the single-line galley top-biased).
+    let line_h = font.size * 1.4;
+    let inner = Rect::from_min_max(
+        egui::pos2(rect.min.x + 8.0 * s, rect.center().y - line_h * 0.5),
+        egui::pos2(rect.max.x - 8.0 * s, rect.center().y + line_h * 0.5),
+    );
+    let mut tui = cui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    tui.set_opacity(t);
+    let mut te = egui::TextEdit::singleline(text)
+        .desired_width(inner.width())
+        .font(font.clone())
+        .frame(egui::Frame::NONE)
+        .margin(egui::Margin::ZERO);
+    if let Some(h) = hint {
+        te = te.hint_text(egui::RichText::new(h).font(font));
+    }
+    tui.add(te)
+}
+
 fn flat_button(
     ui: &mut egui::Ui,
     origin: Pos2,
@@ -10247,6 +10395,44 @@ fn ui_tab_libraries(ui: &mut egui::Ui, panel: Rect, t: f32, ytdlp: &mut ytdlp::Y
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Settings TextBoxes: the editable field stays inside the ONE
+    /// painted box (the old default-framed TextEdit overflowed it into
+    /// the button row) and still takes typing.
+    #[test]
+    fn settings_text_box_stays_inside_its_frame() {
+        let ctx = egui::Context::default();
+        let boxr = Rect::from_min_size(egui::pos2(20.0, 40.0), egui::vec2(400.0, 26.0));
+        let mut text = String::new();
+        let mut field = Rect::NOTHING;
+        for events in [vec![], vec![egui::Event::Text("C:/x.exe".into())]] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 200.0))),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                let painter = ui.painter().clone();
+                let r = settings_text_box(
+                    ui,
+                    &painter,
+                    boxr,
+                    &mut text,
+                    Some("Path to xenia.exe"),
+                    egui::FontId::proportional(14.0),
+                    Some(Color32::from_gray(43)),
+                    Color32::from_gray(105),
+                    1.0,
+                    1.0,
+                );
+                r.request_focus();
+                field = r.rect;
+            });
+        }
+        assert!(boxr.contains_rect(field), "field {field:?} escapes box {boxr:?}");
+        assert_eq!(text, "C:/x.exe");
+    }
 
     /// A staged palette must promote only once the track is audibly
     /// playing — not at open() (a stream spends seconds resolving and

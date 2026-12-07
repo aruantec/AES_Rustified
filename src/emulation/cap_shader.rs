@@ -409,6 +409,14 @@ impl CaptureShader {
         &self.order
     }
 
+    /// The shared GPU handles a sibling renderer (the embedded PSX
+    /// host-GPU backend) builds pipelines on — the same device, queue
+    /// and surface format so its callbacks composite into the same
+    /// render pass.
+    pub fn wgpu_parts(&self) -> (&wgpu::Device, &wgpu::Queue, wgpu::TextureFormat) {
+        (&self.device, &self.queue, self.format)
+    }
+
     /// Open a `wgc::GpuShare`'s NT handles on this device — the
     /// textures become ordinary `wgpu::Texture`s (Bgra8) the
     /// pipelines sample in place. `Err(reason)` when the backend
@@ -643,6 +651,65 @@ impl CaptureShader {
             wait,
             adjust,
         ))
+    }
+
+    /// A capture-shader bind group over an arbitrary texture view —
+    /// lets a sibling renderer's surface (the embedded PSX hw
+    /// backend's scaled target) feed the named-shader pipelines the
+    /// same way an imported capture frame does.
+    pub fn view_bind_group(&self, view: &wgpu::TextureView) -> wgpu::BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("capshader_ext_bg"),
+            layout: &self.bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniforms.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        })
+    }
+
+    /// `callback_gpu` variant for a texture whose shown region is a
+    /// sub-rect (PSX: the display crop inside the scaled target).
+    /// `in_size` is the shown region for the shader's input-size
+    /// semantics, `tex_size` the real texture dims for tap math.
+    pub fn callback_tex(
+        &mut self,
+        name: &str,
+        dest: Rect,
+        uv: Rect,
+        fade: f32,
+        in_size: [u32; 2],
+        tex_size: [u32; 2],
+        frame_count: f32,
+        pixels_per_point: f32,
+        bind_group: wgpu::BindGroup,
+        adjust: (f32, f32, [f32; 4]),
+    ) -> Option<CapCallback> {
+        let pipeline = self.pipeline_for(name)?;
+        let mut cb = self.mk_callback(
+            pipeline,
+            bind_group,
+            dest,
+            uv,
+            fade,
+            in_size,
+            frame_count,
+            pixels_per_point,
+            None,
+            adjust,
+        );
+        cb.values.texture_size = [tex_size[0] as f32, tex_size[1] as f32];
+        Some(cb)
     }
 
     fn mk_callback(
@@ -1043,6 +1110,7 @@ mod tests {
     /// exact "capture goes black" failure mode this guards.
     #[test]
     fn pipelines_draw_on_gpu() {
+        let _gpu_guard = crate::emulation::wgc::GPU_TEST_LOCK.lock().unwrap();
         let inst =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = block_on(inst.request_adapter(&wgpu::RequestAdapterOptions::default()))
@@ -1326,5 +1394,79 @@ mod tests {
             }
         }
         assert!(failed.is_empty(), "GPU pipeline failures: {failed:?}");
+    }
+
+    /// The PSX host-GPU path feeds the named-shader pipelines through
+    /// `callback_tex` + `view_bind_group` — regression for "the
+    /// overlay-shader combobox does nothing on PSX" (its scanout used
+    /// to bypass cap_shader entirely). The callback must carry the
+    /// real texture dims for tap math while `input_size` stays the
+    /// shown crop, and the uv window maps the crop inside it.
+    #[test]
+    fn callback_tex_maps_crop_into_texture() {
+        let _gpu_guard = crate::emulation::wgc::GPU_TEST_LOCK.lock().unwrap();
+        let inst =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = block_on(inst.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .expect("no wgpu adapter");
+        let (device, queue) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .expect("no wgpu device");
+        let format = wgpu::TextureFormat::Bgra8UnormSrgb;
+        let renderer =
+            eframe::egui_wgpu::Renderer::new(&device, format, Default::default());
+        let rs = eframe::egui_wgpu::RenderState {
+            adapter: adapter.clone(),
+            available_adapters: vec![adapter],
+            instance: inst,
+            device: device.clone(),
+            queue: queue.clone(),
+            target_format: format,
+            renderer: std::sync::Arc::new(eframe::epaint::mutex::RwLock::new(renderer)),
+        };
+        let mut cs = super::CaptureShader::new(&rs);
+        // An arbitrary texture standing in for the PSX scaled target.
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 256,
+                height: 128,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        let bg = cs.view_bind_group(&view);
+        let dest = super::Rect::from_min_max(
+            eframe::egui::pos2(10.0, 20.0),
+            eframe::egui::pos2(110.0, 120.0),
+        );
+        let uv = super::Rect::from_min_max(
+            eframe::egui::pos2(0.25, 0.5),
+            eframe::egui::pos2(0.75, 1.0),
+        );
+        let cb = cs
+            .callback_tex(
+                "",
+                dest,
+                uv,
+                1.0,
+                [64, 64],
+                [256, 128],
+                42.0,
+                1.0,
+                bg,
+                (1.0, 1.0, [1.0; 4]),
+            )
+            .expect("callback_tex must produce a callback");
+        assert_eq!(cb.values.texture_size, [256.0, 128.0]);
+        assert_eq!(cb.values.input_size, [64.0, 64.0]);
+        assert_eq!(cb.values.uv_off, [0.25, 0.5]);
+        assert_eq!(cb.values.uv_scale, [0.5, 0.5]);
     }
 }

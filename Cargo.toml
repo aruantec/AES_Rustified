@@ -57,6 +57,14 @@ tiny-skia = "0.11"
 read-fonts = "0.45"
 raw-window-handle = "0.6"
 serde_norway = "0.9.42"
+# Gamepads for the embedded PSX core — same version the core's own
+# frontends use; XInput + generic HID, native hot-plug events.
+gilrs = "0.11"
+
+# Embedded PSX core (sibling checkout of github.com/aruantec/AES_PSX)
+# — the Emulation view's built-in PSX handler. Default features keep
+# the cranelift dynarec on.
+aruanpsx = { git = "https://github.com/aruantec/AES_PSX", branch = "main" }
 
 # POSIX kill()/SIGSTOP/SIGCONT for session stop+pause on unix.
 [target.'cfg(unix)'.dependencies]
@@ -121,6 +129,9 @@ windows = { version = "0.62", features = [
     "Graphics_DirectX",
     "Graphics_DirectX_Direct3D11",
     "Foundation",
+    "Foundation_Collections",
+    "Media",
+    "Win32_System_Com",
 ] }
 
 [target.'cfg(windows)'.build-dependencies]

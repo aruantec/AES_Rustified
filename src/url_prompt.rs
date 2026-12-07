@@ -7,7 +7,7 @@
 
 use eframe::egui::{self, Align2, Color32, FontId, Key, Pos2, Rect, Stroke, Vec2};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Url,
     Playlist,
@@ -231,22 +231,113 @@ impl UrlPrompt {
                 .desired_width(text_rect.width() - 4.0 * s)
                 .frame(egui::Frame::NONE),
         );
-        if self.want_focus {
-            resp.request_focus();
+        // The box keeps focus while the modal is up — a click anywhere
+        // (the 45px pill around the 22px text row, or the scrim) used
+        // to take focus away, and treating that focus loss as "submit"
+        // closed the prompt on the first click. Focusing also places
+        // the caret: a programmatic request_focus leaves the edit state
+        // without a cursor range, so typing worked but no caret was
+        // ever painted.
+        if self.shown && (self.want_focus || !resp.has_focus()) {
+            focus_with_caret(&ctx, &resp, &self.text);
             self.want_focus = false;
         }
-        // Enter submits; Esc dismisses (Lacrima's popup processes the
-        // text on close either way). The singleline TextEdit surrenders
-        // focus on Enter — nothing else can take focus while the modal
-        // is up, so lost_focus IS the submit; the overlay-level key read
-        // covers Esc/Enter when the box isn't focused.
-        if resp.lost_focus()
-            || ctx.input(|i| {
-                i.key_pressed(Key::Enter) || i.key_pressed(Key::Escape)
-            })
-        {
+        // Only Enter (submit) and Esc (dismiss) close it — Lacrima's
+        // popup processes the text on close either way.
+        if ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Escape)) {
             self.shown = false;
         }
         None
+    }
+}
+
+/// Focus the textbox with a caret at the end of `text`.
+fn focus_with_caret(ctx: &egui::Context, resp: &egui::Response, text: &str) {
+    resp.request_focus();
+    let mut state = egui::TextEdit::load_state(ctx, resp.id).unwrap_or_default();
+    if state.cursor.char_range().is_none() {
+        let end = egui::text::CCursor::new(text.chars().count());
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(end)));
+        state.store(ctx, resp.id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Run one frame of the prompt; returns the closed-with value.
+    fn frame(
+        ctx: &egui::Context,
+        p: &mut UrlPrompt,
+        events: Vec<egui::Event>,
+    ) -> Option<(Kind, String)> {
+        let mut out = None;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let o = ctx.run_ui(input, |ui| {
+            let r = ui.max_rect();
+            out = p.ui(ui, r, 1.0);
+        });
+        drop(o);
+        out
+    }
+
+    fn click(pos: Pos2) -> Vec<egui::Event> {
+        let b = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        vec![egui::Event::PointerMoved(pos), b(true), b(false)]
+    }
+
+    /// Clicking the textbox (anywhere on the pill) must not close the
+    /// prompt; the box keeps focus with a caret so typing goes in, and
+    /// only Enter submits.
+    #[test]
+    fn clicking_the_box_keeps_prompt_open_and_focused() {
+        let ctx = egui::Context::default();
+        let mut p = UrlPrompt::new();
+        p.open(Kind::Url, &ctx);
+        frame(&ctx, &mut p, vec![]);
+        // The pill centre sits below the screen centre; click its
+        // upper part — outside the 22px text row, on the pill.
+        for pos in [Pos2::new(500.0, 370.0), Pos2::new(500.0, 383.0), Pos2::new(120.0, 120.0)] {
+            frame(&ctx, &mut p, click(pos));
+            frame(&ctx, &mut p, vec![]);
+            assert!(p.is_open() && p.shown, "click at {pos:?} closed the prompt");
+        }
+        frame(&ctx, &mut p, vec![egui::Event::Text("https://x.y/z".into())]);
+        assert_eq!(p.text, "https://x.y/z", "typing lands in the box");
+        // Caret exists (a cursor range) so it is painted.
+        let id = ctx.memory(|m| m.focused()).expect("box focused");
+        let st = egui::TextEdit::load_state(&ctx, id).expect("edit state");
+        assert!(st.cursor.char_range().is_some(), "caret placed");
+        // Enter submits after the fade.
+        frame(&ctx, &mut p, vec![egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(!p.shown);
+        let mut got = None;
+        for _ in 0..200 {
+            if let Some(r) = frame(&ctx, &mut p, vec![]) {
+                got = Some(r);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(got, Some((Kind::Url, "https://x.y/z".into())));
     }
 }
