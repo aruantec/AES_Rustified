@@ -25,6 +25,10 @@ pub struct UrlPrompt {
     /// Set while a playlist expansion is in flight (Lacrima's
     /// IsAddingPlaylist) — blocks re-entry.
     pub playlist_busy: bool,
+    /// Pass the prompt last drew in. A second `ui` call in the same
+    /// pass is ignored: two copies of the textbox each re-take focus
+    /// from the other every frame, so typed text reached neither.
+    drawn_pass: Option<u64>,
 }
 
 impl UrlPrompt {
@@ -36,6 +40,7 @@ impl UrlPrompt {
             shown: false,
             want_focus: false,
             playlist_busy: false,
+            drawn_pass: None,
         }
     }
 
@@ -77,6 +82,11 @@ impl UrlPrompt {
             return None;
         }
         let ctx = ui.ctx().clone();
+        let pass = ctx.cumulative_pass_nr();
+        if self.drawn_pass == Some(pass) {
+            return None;
+        }
+        self.drawn_pass = Some(pass);
         // Same 0.45s CubicEaseOut as Lacrima's popup opacity
         // transition.
         let id = egui::Id::unique("url-prompt-fade");
@@ -109,7 +119,9 @@ impl UrlPrompt {
             Kind::Url => ("Enter Url", "Enter Url here", false),
             Kind::Playlist => ("Enter Url", "Enter Playlist Url here", true),
         };
-        let box_w = 450.0 * s;
+        // Capped to the content width — the mini shell is narrower
+        // than the 450px pill and clipped both ends of it.
+        let box_w = (450.0 * s).min(content.width() - 32.0 * s).max(120.0 * s);
         let box_h = 45.0 * s;
         let title_h = 34.0 * s;
         let gap = 16.0 * s;
@@ -339,5 +351,43 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(got, Some((Kind::Url, "https://x.y/z".into())));
+    }
+
+    /// Mini mode drew the prompt twice per pass (the mini shell's copy
+    /// plus the main overlay tail's, under different ids). The copies
+    /// stole focus from each other every frame and nothing typed ever
+    /// landed. The second call in a pass must be a no-op.
+    #[test]
+    fn drawing_twice_in_one_pass_still_takes_typing() {
+        let ctx = egui::Context::default();
+        let mut p = UrlPrompt::new();
+        p.open(Kind::Url, &ctx);
+        let run = |p: &mut UrlPrompt, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0))),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let o = ctx.run_ui(input, |ui| {
+                let r = ui.max_rect();
+                // Two different parents → two different auto ids, like
+                // the mini scope and the main overlay tail.
+                ui.scope(|ui| {
+                    p.ui(ui, r, 1.0);
+                });
+                ui.scope(|ui| {
+                    ui.scope(|ui| {
+                        p.ui(ui, r, 1.0);
+                    });
+                });
+            });
+            drop(o);
+        };
+        for _ in 0..3 {
+            run(&mut p, vec![]);
+        }
+        run(&mut p, vec![egui::Event::Text("abc".into())]);
+        assert_eq!(p.text, "abc", "typing lands with a doubled draw");
     }
 }

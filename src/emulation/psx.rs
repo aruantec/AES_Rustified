@@ -155,15 +155,15 @@ pub struct Session {
 
 /// Disc extensions the embedded core opens (`aruanpsx::disc::Disc::load`).
 fn accepts_disc(ext: &str) -> bool {
-    matches!(ext, "cue" | "bin" | "img" | "ccd")
+    matches!(ext, "cue" | "bin" | "img" | "ccd" | "pbp")
 }
 
 impl Session {
     /// Load the disc and start the emulation worker. `bios` must be
     /// a raw 512 KiB dump — `resolve_bios` finds one.
     pub fn start(bios: &Path, game: &Path) -> Result<Self, String> {
-        // AruanPSX loads .cue/.bin and CloneCD .img/.ccd — packaged
-        // formats (chd/pbp/ecm) are DuckStation territory; say so
+        // AruanPSX loads .cue/.bin, CloneCD .img/.ccd and PS1
+        // EBOOT.PBP packages — chd/ecm are DuckStation territory; say so
         // instead of dying on a cue parse of an unrelated binary.
         let ext = game
             .extension()
@@ -172,7 +172,7 @@ impl Session {
             .to_ascii_lowercase();
         if !accepts_disc(&ext) {
             return Err(format!(
-                "AruanPSX loads .cue/.bin/.img discs — set DuckStation as the PSX default for .{ext}"
+                "AruanPSX loads .cue/.bin/.img/.pbp discs — set DuckStation as the PSX default for .{ext}"
             ));
         }
         let bios = std::fs::read(bios).map_err(|e| format!("BIOS read failed: {e}"))?;
@@ -1272,10 +1272,10 @@ mod tests {
 
     #[test]
     fn embedded_core_accepts_clonecd_images() {
-        for ext in ["cue", "bin", "img", "ccd"] {
+        for ext in ["cue", "bin", "img", "ccd", "pbp"] {
             assert!(accepts_disc(ext), "{ext}");
         }
-        for ext in ["chd", "pbp", "iso", "m3u"] {
+        for ext in ["chd", "iso", "m3u"] {
             assert!(!accepts_disc(ext), "{ext}");
         }
     }

@@ -7,7 +7,8 @@
 //!
 //! Commands from every source land in one queue the app drains in
 //! `logic()`, so they work while minimized too (eframe skips `ui()`
-//! then). Off Windows everything is a no-op.
+//! then). On Linux the same `Media` API is MPRIS (`crate::mpris`);
+//! elsewhere it is a no-op.
 
 /// A transport command from SMTC (media keys, flyout) or a thumbnail
 /// toolbar button.
@@ -55,10 +56,13 @@ pub fn taskbar_progress(np: &NowPlaying) -> Option<(bool, u64)> {
 #[cfg(windows)]
 pub use imp::Media;
 
-#[cfg(not(windows))]
+#[cfg(all(unix, not(target_os = "macos")))]
+pub use crate::mpris::Media;
+
+#[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
 pub struct Media;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
 impl Media {
     pub fn install(_cc: &eframe::CreationContext<'_>) -> Self {
         Media
@@ -76,7 +80,11 @@ pub fn smtc_active() -> bool {
     {
         imp::SMTC_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
     }
-    #[cfg(not(windows))]
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        crate::mpris::ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
     {
         false
     }

@@ -18,6 +18,16 @@
 //! drags the parked mini with it.
 #![cfg(all(unix, not(target_os = "macos")))]
 
+/// Opt-in only (`AES_MINI_SUBSURFACE=1`). The ghost parent stays a
+/// full-size (maximized) transparent window behind the mini — users
+/// see it as a big invisible "box" around the player (window outline,
+/// overview/alt-tab thumbnail, stacking). By default the mini resizes
+/// the real toplevel like X11/Windows; Wayland then places it, and it
+/// moves by dragging, but a saved position can't be restored.
+pub fn enabled() -> bool {
+    std::env::var_os("AES_MINI_SUBSURFACE").is_some_and(|v| v != "0")
+}
+
 use std::ffi::{c_char, c_void, CStr};
 use std::ptr::NonNull;
 use std::sync::OnceLock;
@@ -175,16 +185,28 @@ unsafe impl Sync for WlWin {}
 // The floating window
 // ----------------------------------------------------------------
 
-/// Integer buffer scale for the subsurface. GNOME runs fractional
-/// output scale (2.667 here); wl_surface.set_buffer_scale is integer
-/// only, so the mini renders at 3x — slightly denser than the main
-/// window but fully crisp.
-const BUF_SCALE: i32 = 3;
+/// Integer buffer scale for the subsurface: the parent's output scale
+/// rounded UP (wl_surface.set_buffer_scale is integer only). GNOME's
+/// fractional 2.667 renders at 3x — slightly denser, fully crisp. It
+/// must never exceed the next integer: a fixed 3x on a 1x monitor made
+/// the compositor shrink every frame 3:1, and the bilinear downscale
+/// dropped glyph strokes ("Flesh" read as "Hesh") — illegible text.
+fn buffer_scale(parent_ppp: f32) -> i32 {
+    (parent_ppp.max(1.0) - 0.01).ceil().clamp(1.0, 4.0) as i32
+}
 
-/// Buffer px must be an exact multiple of BUF_SCALE — a fractional
-/// logical size makes `size*scale` non-integral, which is a Wayland
-/// protocol error that kills the client. Snapping to whole points
-/// keeps `size*BUF_SCALE` exact (and sub-point sizing is invisible).
+/// The mini context's egui zoom: its `native_pixels_per_point` carries
+/// the PARENT's scale (the app derives its DPI-based UI scale from it,
+/// exactly as in the main window), so the zoom lifts pixels-per-point
+/// to the buffer scale the surface actually presents at.
+fn mini_zoom(parent_ppp: f32, buf_scale: i32) -> f32 {
+    buf_scale as f32 / parent_ppp.max(0.1)
+}
+
+/// Buffer px must be an exact multiple of the buffer scale — a
+/// fractional logical size makes `size*scale` non-integral, which is a
+/// Wayland protocol error that kills the client. Snapping to whole
+/// points keeps `size*scale` exact (and sub-point sizing is invisible).
 fn snap_size(mut size: Vec2) -> Vec2 {
     size.x = size.x.round().max(1.0);
     size.y = size.y.round().max(1.0);
@@ -202,6 +224,8 @@ pub(crate) struct MiniWin {
     surface: *mut wl_proxy,     // child wl_surface
     subsurface: *mut wl_proxy,
     region_iface: *const wl_interface,
+    /// Current integer buffer scale (see `buffer_scale`).
+    buf_scale: i32,
     // egui + gpu
     ctx: egui::Context,
     main_ctx: egui::Context,
@@ -241,6 +265,7 @@ impl MiniWin {
         pos: Pos2,
     ) -> Option<Self> {
         let size = snap_size(size);
+        let buf_scale = buffer_scale(parent_ppp(&main_ctx));
         let (RawDisplayHandle::Wayland(dh), RawWindowHandle::Wayland(wh)) = (
             window.display_handle().ok()?.as_raw(),
             window.window_handle().ok()?.as_raw(),
@@ -299,8 +324,8 @@ impl MiniWin {
             }
             // Own commit schedule — don't wait on parent commits.
             wl!(wl_proxy_marshal(subsurface, 5 /* set_desync */));
-            // Present at BUF_SCALE density.
-            wl!(wl_proxy_marshal(surface, 8 /* set_buffer_scale */, BUF_SCALE));
+            // Present at the parent output's (rounded-up) density.
+            wl!(wl_proxy_marshal(surface, 8 /* set_buffer_scale */, buf_scale));
             // Empty input region — events fall through to the parent.
             let empty = wl!(wl_proxy_marshal_constructor(
                 globals.compositor,
@@ -332,8 +357,8 @@ impl MiniWin {
                 .find(|m| matches!(m, wgpu::CompositeAlphaMode::PreMultiplied))
                 .unwrap_or(caps.alpha_modes[0]);
             let (pw, ph) = (
-                size.x as u32 * BUF_SCALE as u32,
-                size.y as u32 * BUF_SCALE as u32,
+                size.x as u32 * buf_scale as u32,
+                size.y as u32 * buf_scale as u32,
             );
             let cfg = wgpu::SurfaceConfiguration {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
@@ -364,6 +389,7 @@ impl MiniWin {
                 surface,
                 subsurface,
                 region_iface,
+                buf_scale,
                 ctx,
                 main_ctx,
                 renderer,
@@ -435,12 +461,12 @@ impl MiniWin {
         }
     }
 
-    /// Apply a new size: reconfigure the swapchain at BUF_SCALE.
+    /// Apply a new size: reconfigure the swapchain at the buffer scale.
     fn resize_surface(&mut self) {
         self.size = snap_size(self.size);
         let (w, h) = (
-            self.size.x as u32 * BUF_SCALE as u32,
-            self.size.y as u32 * BUF_SCALE as u32,
+            self.size.x as u32 * self.buf_scale as u32,
+            self.size.y as u32 * self.buf_scale as u32,
         );
         if self.cfg.width != w || self.cfg.height != h {
             self.cfg.width = w;
@@ -696,7 +722,7 @@ impl MiniWin {
         // surface's (meaningless) origin; position is owned here.
         info.outer_rect = None;
         info.monitor_size = raw.viewport().monitor_size;
-        info.native_pixels_per_point = Some(BUF_SCALE as f32);
+        info.native_pixels_per_point = Some(parent_ppp(&self.main_ctx));
         info.minimized = Some(false);
         info.maximized = Some(false);
         info.fullscreen = Some(false);
@@ -811,7 +837,7 @@ impl MiniWin {
         let view = frame.texture.create_view(&Default::default());
         let sd = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [self.cfg.width, self.cfg.height],
-            pixels_per_point: BUF_SCALE as f32,
+            pixels_per_point: self.buf_scale as f32,
         };
         let mut enc = self
             .device
@@ -875,6 +901,17 @@ impl MiniWin {
             }
         }
         self.route(raw, s);
+        // Follow the parent's output scale (monitor moves, scale
+        // changes): the buffer scale steps with it, and the zoom keeps
+        // egui's pixels-per-point equal to the buffer scale.
+        let ppp = parent_ppp(&self.main_ctx);
+        let bs = buffer_scale(ppp);
+        if bs != self.buf_scale {
+            self.buf_scale = bs;
+            wl!(wl_proxy_marshal(self.surface, 8 /* set_buffer_scale */, bs));
+            self.resize_surface();
+        }
+        self.ctx.set_zoom_factor(mini_zoom(ppp, bs));
         let input = self.mini_input(raw, true);
         let mctx = self.ctx.clone();
         let mut body = Some(ui_body);
@@ -964,6 +1001,13 @@ impl Drop for MiniWin {
     }
 }
 
+/// The parent window's native pixels-per-point (its output scale).
+fn parent_ppp(main_ctx: &egui::Context) -> f32 {
+    main_ctx
+        .input(|i| i.viewport().native_pixels_per_point)
+        .unwrap_or(1.0)
+}
+
 /// Cursor shape for a resize grip direction.
 fn cursor_icon(dir: ResizeDirection) -> egui::CursorIcon {
     use egui::CursorIcon::*;
@@ -975,4 +1019,42 @@ fn cursor_icon(dir: ResizeDirection) -> egui::CursorIcon {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
 
+    /// The buffer scale is the output scale rounded up — never a fixed
+    /// 3x (a 3:1 compositor downscale on 1x monitors broke glyphs).
+    #[test]
+    fn buffer_scale_follows_the_output() {
+        assert_eq!(buffer_scale(1.0), 1);
+        assert_eq!(buffer_scale(1.25), 2);
+        assert_eq!(buffer_scale(2.0), 2);
+        assert_eq!(buffer_scale(2.6666667), 3);
+        assert_eq!(buffer_scale(0.5), 1);
+    }
+
+    /// The mini pass reports the parent's DPI (so the app's UI scale
+    /// matches the main window — a 3x report halved every size on a 1x
+    /// monitor) and zooms to the buffer scale for rendering.
+    #[test]
+    fn mini_pass_uses_parent_dpi_and_buffer_ppp() {
+        for ppp in [1.0f32, 1.5, 2.0, 2.6666667] {
+            let bs = buffer_scale(ppp);
+            let ctx = egui::Context::default();
+            ctx.set_zoom_factor(mini_zoom(ppp, bs));
+            let mut input = egui::RawInput::default();
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point =
+                Some(ppp);
+            let mut seen = (0.0, 0.0);
+            let _ = ctx.run_ui(input, |ui| {
+                seen = (
+                    ui.ctx().input(|i| i.viewport().native_pixels_per_point.unwrap()),
+                    ui.ctx().pixels_per_point(),
+                );
+            });
+            assert_eq!(seen.0, ppp, "app sees the parent's DPI");
+            assert!((seen.1 - bs as f32).abs() < 1e-3, "renders at buffer scale: {seen:?}");
+        }
+    }
+}

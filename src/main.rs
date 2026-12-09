@@ -16,6 +16,8 @@ mod logo;
 mod meta_cache;
 mod mini;
 #[cfg(all(unix, not(target_os = "macos")))]
+mod mpris;
+#[cfg(all(unix, not(target_os = "macos")))]
 mod miniwin;
 mod paint;
 mod particles;
@@ -353,33 +355,15 @@ fn main() -> eframe::Result<()> {
     // player keeps its own rect and smaller size floor so the normal
     // window's size survives a round-trip through mini mode. Window
     // position is session-only — every launch centers.
-    let w = &settings.window;
-    // On Wayland the mini shell is a subsurface — the toplevel always
-    // keeps the NORMAL geometry so un-maximize restores the right
-    // rect. X11/Windows still resize the window itself.
+    // Only the opt-in Wayland subsurface mini (miniwin.rs) keeps the
+    // toplevel at the NORMAL geometry; everywhere else the window
+    // itself is the mini's size.
     #[cfg(all(unix, not(target_os = "macos")))]
-    let wayland_session = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let subsurface_mini =
+        std::env::var_os("WAYLAND_DISPLAY").is_some() && miniwin::enabled();
     #[cfg(not(all(unix, not(target_os = "macos"))))]
-    let wayland_session = false;
-    let (inner, min) = if w.mini && !wayland_session {
-        (
-            Vec2::new(
-                w.mini_width.max(mini::MIN_SIZE.x),
-                w.mini_height.max(mini::MIN_SIZE.y),
-            ),
-            mini::MIN_SIZE,
-        )
-    } else {
-        (
-            Vec2::new(w.width.max(360.0), w.height.max(260.0)),
-            Vec2::new(360.0, 260.0),
-        )
-    };
-    let pos = if w.mini && !wayland_session {
-        w.mini_x.zip(w.mini_y)
-    } else {
-        w.x.zip(w.y)
-    };
+    let subsurface_mini = false;
+    let (inner, min, pos) = initial_window_geometry(&settings.window, subsurface_mini);
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("AES Oxide")
         // Wayland/X11 window identity — the compositor resolves the
@@ -436,6 +420,52 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(AesRustApp::new(cc, settings)))
         }),
     )
+}
+
+/// The mode switch's geometry swap has landed: the window is within
+/// a few points of the target shell size.
+fn switch_size_applied(size: Vec2, target: Vec2) -> bool {
+    (size.x - target.x).abs() < 4.0 && (size.y - target.y).abs() < 4.0
+}
+
+/// Whether the live window size may be mirrored into the current
+/// shell's settings slot. `since_switch` is the time since a mode
+/// switch applied its geometry (None = no switch pending): mirroring
+/// resumes once the window reaches the target size, or after 1.5 s —
+/// by then a different size is the compositor's real answer (clamped
+/// to a min size / screen), not a stale pre-switch one.
+fn size_mirror_ready(size: Vec2, target: Vec2, since_switch: Option<f32>) -> bool {
+    match since_switch {
+        None => true,
+        Some(t) => switch_size_applied(size, target) || t >= 1.5,
+    }
+}
+
+/// Launch geometry `(inner size, min size, position)`. The persisted
+/// shell mode picks it: the mini player keeps its own rect and smaller
+/// size floor so the normal window's size survives a round-trip.
+/// `subsurface_mini` (the opt-in Wayland floating mini) keeps the
+/// toplevel at the normal rect — the mini paints in a subsurface.
+fn initial_window_geometry(
+    w: &settings::Window,
+    subsurface_mini: bool,
+) -> (Vec2, Vec2, Option<(f32, f32)>) {
+    if w.mini && !subsurface_mini {
+        (
+            Vec2::new(
+                w.mini_width.max(mini::MIN_SIZE.x),
+                w.mini_height.max(mini::MIN_SIZE.y),
+            ),
+            mini::MIN_SIZE,
+            w.mini_x.zip(w.mini_y),
+        )
+    } else {
+        (
+            Vec2::new(w.width.max(360.0), w.height.max(260.0)),
+            Vec2::new(360.0, 260.0),
+            w.x.zip(w.y),
+        )
+    }
 }
 
 /// The usable screen rect (work area — minus taskbar/docked bars) in
@@ -779,6 +809,10 @@ struct AesRustApp {
     centered: bool,
     /// Armed by the title-bar switch button; drives the crossfade.
     mode_switch: Option<ModeSwitch>,
+    /// When the last mode switch applied its geometry — the size mirror
+    /// stays off until the window reaches the new shell's size (see
+    /// `size_mirror_ready`).
+    switch_settle: Option<std::time::Instant>,
     /// Wayland-only floating mini window (subsurface + private egui
     /// context). None on X11/Windows — they keep the resize path.
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -1953,6 +1987,7 @@ impl AesRustApp {
             },
             dpi_base,
             mode_switch: None,
+            switch_settle: None,
             #[cfg(all(unix, not(target_os = "macos")))]
             miniwin: None,
             #[cfg(all(unix, not(target_os = "macos")))]
@@ -2708,9 +2743,11 @@ impl eframe::App for AesRustApp {
         {
             if self.miniwin.is_none() && !self.miniwin_tried {
                 self.miniwin_tried = true;
-                if let (Some(win), Some(rs)) =
-                    (frame.winit_window(), frame.wgpu_render_state())
-                {
+                if let (true, Some(win), Some(rs)) = (
+                    miniwin::enabled(),
+                    frame.winit_window(),
+                    frame.wgpu_render_state(),
+                ) {
                     let w = &self.settings.window;
                     let size = Vec2::new(
                         w.mini_width.max(mini::MIN_SIZE.x),
@@ -2822,15 +2859,35 @@ impl AesRustApp {
         // so the restored size is the normal one). Suspended during a
         // mode switch — the mid-transition size must not corrupt the
         // outgoing slot's snapshot or race the incoming geometry.
-        if !maximized && !is_fullscreen && self.mode_switch.is_none() {
-            // Wayland reports no window position, so `inner_rect` is
-            // None there — fall back to the screen rect (identical size
-            // in points) or the size is never persisted.
-            let size = ui
-                .ctx()
-                .input(|i| i.viewport().inner_rect)
-                .map(|r| r.size())
-                .unwrap_or_else(|| ui.ctx().content_rect().size());
+        // Wayland reports no window position, so `inner_rect` is None
+        // there — fall back to the screen rect (identical size in
+        // points) or the size is never persisted.
+        let cur_size = ui
+            .ctx()
+            .input(|i| i.viewport().inner_rect)
+            .map(|r| r.size())
+            .unwrap_or_else(|| ui.ctx().content_rect().size());
+        // After a switch, the window may still have the OLD shell's
+        // size (Wayland applies resizes late; the veil only holds
+        // 0.45s). Mirroring then wrote the old size into the new
+        // slot — the "wrong persisted sizes / broken size after
+        // switching back" bug.
+        let mirror_ready = {
+            let w = &self.settings.window;
+            let target = if w.mini {
+                Vec2::new(w.mini_width.max(mini::MIN_SIZE.x), w.mini_height.max(mini::MIN_SIZE.y))
+            } else {
+                Vec2::new(w.width.max(360.0), w.height.max(260.0))
+            };
+            let since = self.switch_settle.map(|t| t.elapsed().as_secs_f32());
+            let ready = size_mirror_ready(cur_size, target, since);
+            if ready {
+                self.switch_settle = None;
+            }
+            ready
+        };
+        if !maximized && !is_fullscreen && self.mode_switch.is_none() && mirror_ready {
+            let size = cur_size;
             #[cfg(not(windows))]
             {
                 static LAST: std::sync::Mutex<Option<egui::Vec2>> =
@@ -3563,6 +3620,7 @@ impl AesRustApp {
                     apply_window_mode(ui.ctx(), settings, &mut self.centered);
                 }
                 sw.swapped = true;
+                self.switch_settle = Some(std::time::Instant::now());
             }
             // Smoothstep on both halves — the veil eases in, sits at
             // black for the geometry swap, and eases back out.
@@ -3580,13 +3638,17 @@ impl AesRustApp {
                     } else {
                         (w.width, w.height)
                     };
-                    ui.ctx()
+                    // Wayland reports no inner_rect — the surface's
+                    // own size (content_rect) still tells whether the
+                    // compositor applied the resize, so the veil holds
+                    // until it has instead of revealing the new
+                    // layout in the old-size window.
+                    let size = ui
+                        .ctx()
                         .input(|i| i.viewport().inner_rect)
-                        .map(|r| {
-                            (r.width() - tw).abs() < 4.0 && (r.height() - th).abs() < 4.0
-                        })
-                        // No rect reporting (Wayland) — don't hold.
-                        .unwrap_or(true)
+                        .map(|r| r.size())
+                        .unwrap_or_else(|| ui.ctx().content_rect().size());
+                    switch_size_applied(size, egui::vec2(tw, th))
                 };
                 if applied || t >= SWITCH_OUT + SWITCH_HOLD {
                     let at = sw.done.get_or_insert_with(std::time::Instant::now);
@@ -3931,12 +3993,13 @@ impl AesRustApp {
                             }
                             None => {}
                         }
-                        // The prompt overlay paints in the normal view
-                        // stack mini returns before — render it here.
-                        // Tag editor modal — the normal view's stack
-                        // is unreachable past the return, so the
-                        // compact layout paints here. Saves refresh
-                        // through the same path the main view drains.
+                        // The modals (tag editor in its compact
+                        // layout, the Add Url prompt) paint here. The
+                        // `return` below only leaves this view scope —
+                        // the overlay tail after it still runs and
+                        // skips its own copies in mini mode.
+                        // Saves refresh through the same path the main
+                        // view drains.
                         if tag_editor.is_open() {
                             tag_editor.ui_compact(ui, content, s);
                         }
@@ -5481,23 +5544,30 @@ impl AesRustApp {
                 }
 
                 // Tag editor modal — topmost content layer (below the
-                // rain/border window effects).
-                if tag_editor.is_open() {
-                    tag_editor.ui(ui, content, s);
+                // rain/border window effects). The mini shell already
+                // drew both modals: its `return` only leaves the view
+                // scope, not this pass, and a second copy of a text
+                // box steals keyboard focus every frame (typing went
+                // nowhere in mini mode).
+                if !settings.window.mini {
+                    if tag_editor.is_open() {
+                        tag_editor.ui(ui, content, s);
+                    }
+                    // Add Url / Add Playlist prompts — same overlay
+                    // spot (Lacrima's popup layer above the content
+                    // scrim).
+                    run_url_prompt(
+                        ui,
+                        content,
+                        s,
+                        url_prompt,
+                        carousel,
+                        albums,
+                        settings,
+                        url_info_rx,
+                        playlist_rx,
+                    );
                 }
-                // Add Url / Add Playlist prompts — same overlay spot
-                // (Lacrima's popup layer above the content scrim).
-                run_url_prompt(
-                    ui,
-                    content,
-                    s,
-                    url_prompt,
-                    carousel,
-                    albums,
-                    settings,
-                    url_info_rx,
-                    playlist_rx,
-                );
 
                 // The Lacrima rain layer sits above everything inside the
                 // window border (content, title bar, settings overlay),
@@ -10381,6 +10451,51 @@ fn ui_tab_libraries(ui: &mut egui::Ui, panel: Rect, t: f32, ytdlp: &mut ytdlp::Y
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Mini mode launches with the WINDOW at the mini's size — the
+    /// ghost-parent subsurface (full-size transparent toplevel, seen as
+    /// a big "box" around the player) is opt-in only.
+    #[test]
+    fn mini_launches_at_mini_size_without_subsurface() {
+        let mut w = settings::Window::default();
+        w.mini = true;
+        w.mini_width = 420.0;
+        w.mini_height = 560.0;
+        w.width = 1600.0;
+        w.height = 1000.0;
+        let (inner, min, _) = initial_window_geometry(&w, false);
+        assert_eq!(inner, Vec2::new(420.0, 560.0));
+        assert_eq!(min, mini::MIN_SIZE);
+        let (inner, ..) = initial_window_geometry(&w, true);
+        assert_eq!(inner, Vec2::new(1600.0, 1000.0), "subsurface keeps the parent normal");
+        w.mini = false;
+        assert_eq!(initial_window_geometry(&w, false).0, Vec2::new(1600.0, 1000.0));
+    }
+
+    /// A late Wayland resize must not write the normal window's size
+    /// into the mini slot (and vice versa) after a switch.
+    #[test]
+    fn switch_does_not_persist_the_old_shell_size() {
+        let normal = Vec2::new(1600.0, 1000.0);
+        let mini = Vec2::new(420.0, 560.0);
+        // Just switched to mini, window still normal-sized: hold.
+        assert!(!size_mirror_ready(normal, mini, Some(0.6)));
+        // Resize landed: mirror again.
+        assert!(size_mirror_ready(mini, mini, Some(0.7)));
+        // Compositor settled on another size: accept it eventually.
+        assert!(size_mirror_ready(Vec2::new(500.0, 560.0), mini, Some(1.6)));
+        // No switch pending: user resizes always persist.
+        assert!(size_mirror_ready(Vec2::new(900.0, 700.0), normal, None));
+    }
+
+    /// The switch veil lifts only once the window has the target size
+    /// (Wayland feeds the surface size; it used to lift instantly).
+    #[test]
+    fn switch_waits_for_the_target_size() {
+        let mini = Vec2::new(420.0, 560.0);
+        assert!(!switch_size_applied(Vec2::new(1600.0, 1000.0), mini));
+        assert!(switch_size_applied(Vec2::new(421.5, 558.0), mini));
+    }
 
     /// Settings TextBoxes: the editable field stays inside the ONE
     /// painted box (the old default-framed TextEdit overflowed it into

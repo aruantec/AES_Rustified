@@ -75,6 +75,10 @@ aruancpsx = { git = "https://github.com/aruantec/AES_CPS-X", branch = "main" }
 # POSIX kill()/SIGSTOP/SIGCONT for session stop+pause on unix.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# MPRIS (org.mpris.MediaPlayer2) — how Linux desktops deliver the
+# keyboard media keys to a player. Same zbus the accessibility stack
+# already pulls in.
+zbus = "5"
 # Nested Wayland compositor for emulator capture — the emulator runs
 # as a client of an in-app compositor and we get each committed frame
 # as a dmabuf/shm buffer directly (no compositor round-trip, no portal
