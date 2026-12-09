@@ -97,6 +97,40 @@ Installs land in `Decomps/` under the app data directory.
 
 Text fields capture their own keys while focused — no shortcuts fire while typing.
 
+## Built-in emulation cores
+
+Some sections run their games inside AES itself instead of an external emulator. When a
+built-in core can't run a game and no other handler is pinned for the section, AES falls back
+to RetroArch (install the matching RetroArch core from the section card).
+
+| Section | Core | What it needs |
+|---|---|---|
+| PSX | AruanPSX | A PlayStation BIOS (`scph*.bin`) in `Emulators\PSX\AruanPSX\bios`, or a path on the AruanPSX row |
+| FBN | AruanCPSX | Nothing — CPS-1, CPS-2 and CPS-3 sets run as-is |
+| NES | AruanNEX | Nothing |
+| SNES | AruanNEX | Nothing for most games; see coprocessor firmware below |
+
+**SNES coprocessor firmware.** A few SNES cartridge chips contain a program ROM of their own.
+AruanNEX does not ship those images; dump them from your own cartridges and copy them into
+`Emulators\SNES\AruanNEX\firmware` (under the app data folder) — AES loads every file in that
+folder and hands it to the core. Expected file names:
+
+| File | Chip | Games (examples) |
+|---|---|---|
+| `dsp1b.rom` | DSP-1 / 1A / 1B | Pilotwings, Super Mario Kart (also run without it, through a built-in fallback) |
+| `dsp2.rom` | DSP-2 | Dungeon Master |
+| `dsp3.rom` | DSP-3 | SD Gundam GX |
+| `dsp4.rom` | DSP-4 | Top Gear 3000 |
+| `st010.rom` | ST010 | F1 ROC II |
+| `st011.rom` | ST011 | Hayazashi Nidan Morita Shougi |
+| `cx4.rom` | Cx4 | Mega Man X2, Mega Man X3 |
+
+Cartridge dumps that already carry the firmware appended after the game data work without a
+separate file. SuperFX, SA-1, S-DD1, SPC7110, OBC1 and S-RTC games need no firmware.
+
+In-game keys for the built-in cores: `F5` save state, `F7` load state, `F6` next slot,
+`F9` debug dump (written to `%TEMP%`), `Ctrl+R` reset (NES / SNES).
+
 ## Build
 
 - Compile: `cargo build --release`

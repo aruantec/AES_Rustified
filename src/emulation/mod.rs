@@ -13,6 +13,7 @@ pub mod libretro;
 pub mod pillarbox;
 pub mod cps;
 pub mod nes;
+pub mod snes;
 pub mod psx;
 pub mod psx_gpu;
 pub mod rom_editor;
@@ -320,7 +321,7 @@ fn fallback_handler(key: &str) -> Option<&'static str> {
         PS4_SECTION => SHADPS4_HANDLER,
         PSX_SECTION => ARUANPSX_HANDLER,
         FBN_SECTION => ARUANCPSX_HANDLER,
-        NES_SECTION => ARUANNEX_HANDLER,
+        NES_SECTION | SNES_SECTION => ARUANNEX_HANDLER,
         PS2_SECTION => PCSX2_HANDLER,
         GCN_SECTION | WII_SECTION => DOLPHIN_HANDLER,
         WIIU_SECTION => CEMU_HANDLER,
@@ -328,7 +329,6 @@ fn fallback_handler(key: &str) -> Option<&'static str> {
         THREE_DS_SECTION
         | N64_SECTION
         | GENESIS_SECTION
-        | SNES_SECTION
         | GBA_SECTION
         | PSP_SECTION
         | SATURN_SECTION
@@ -376,7 +376,7 @@ fn embedded_handler(key: &str) -> Option<(&'static str, &'static str)> {
     match key {
         PSX_SECTION => Some((ARUANPSX_HANDLER, "AruanPSX")),
         FBN_SECTION => Some((ARUANCPSX_HANDLER, "AruanCPSX")),
-        NES_SECTION => Some((ARUANNEX_HANDLER, "AruanNEX")),
+        NES_SECTION | SNES_SECTION => Some((ARUANNEX_HANDLER, "AruanNEX")),
         _ => None,
     }
 }
@@ -433,6 +433,7 @@ macro_rules! state_slots {
 state_slots!(psx::Session);
 state_slots!(cps::Session);
 state_slots!(nes::Session);
+state_slots!(snes::Session);
 
 /// A running session — an external emulator process captured via
 /// WGC (Windows) or the nested compositor, or the embedded AruanPSX
@@ -443,6 +444,7 @@ pub enum Session {
     Psx(psx::Session),
     Cps(cps::Session),
     Nes(nes::Session),
+    Snes(snes::Session),
 }
 
 impl Session {
@@ -452,6 +454,7 @@ impl Session {
             Self::Psx(s) => &s.game,
             Self::Cps(s) => &s.game,
             Self::Nes(s) => &s.game,
+            Self::Snes(s) => &s.game,
         }
     }
 
@@ -461,6 +464,7 @@ impl Session {
             Self::Psx(s) => s.status(),
             Self::Cps(s) => s.status(),
             Self::Nes(s) => s.status(),
+            Self::Snes(s) => s.status(),
         }
     }
 
@@ -470,6 +474,7 @@ impl Session {
             Self::Psx(s) => s.frames(),
             Self::Cps(s) => s.frames(),
             Self::Nes(s) => s.frames(),
+            Self::Snes(s) => s.frames(),
         }
     }
 
@@ -479,6 +484,7 @@ impl Session {
             Self::Psx(s) => s.gpu_state(),
             Self::Cps(s) => s.gpu_state(),
             Self::Nes(s) => s.gpu_state(),
+            Self::Snes(s) => s.gpu_state(),
         }
     }
 
@@ -488,6 +494,7 @@ impl Session {
             Self::Psx(s) => s.render(),
             Self::Cps(s) => s.render(),
             Self::Nes(s) => s.render(),
+            Self::Snes(s) => s.render(),
         }
     }
 
@@ -497,6 +504,7 @@ impl Session {
             Self::Psx(s) => s.stop(),
             Self::Cps(s) => s.stop(),
             Self::Nes(s) => s.stop(),
+            Self::Snes(s) => s.stop(),
         }
     }
 
@@ -506,6 +514,7 @@ impl Session {
             Self::Psx(s) => s.set_paused(on),
             Self::Cps(s) => s.set_paused(on),
             Self::Nes(s) => s.set_paused(on),
+            Self::Snes(s) => s.set_paused(on),
         }
     }
 
@@ -515,6 +524,7 @@ impl Session {
             Self::Psx(s) => s.is_paused(),
             Self::Cps(s) => s.is_paused(),
             Self::Nes(s) => s.is_paused(),
+            Self::Snes(s) => s.is_paused(),
         }
     }
 
@@ -524,7 +534,7 @@ impl Session {
     pub fn embedded(&self) -> bool {
         match self {
             Self::External(s) => s.embedded(),
-            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) => true,
+            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) => true,
         }
     }
 
@@ -534,6 +544,7 @@ impl Session {
             Self::Psx(s) => s.finished(),
             Self::Cps(s) => s.finished(),
             Self::Nes(s) => s.finished(),
+            Self::Snes(s) => s.finished(),
         }
     }
 
@@ -542,7 +553,7 @@ impl Session {
     pub fn external(&self) -> Option<&xenia::Session> {
         match self {
             Self::External(s) => Some(s),
-            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) => None,
+            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) => None,
         }
     }
 
@@ -553,6 +564,7 @@ impl Session {
             Self::Psx(s) => Some(s),
             Self::Cps(s) => Some(s),
             Self::Nes(s) => Some(s),
+            Self::Snes(s) => Some(s),
             Self::External(_) => None,
         }
     }
@@ -579,7 +591,7 @@ impl Session {
     pub fn send_activation(&self) -> usize {
         match self {
             Self::External(s) => s.send_activation(),
-            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) => 0,
+            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) => 0,
         }
     }
 }
@@ -1394,7 +1406,7 @@ impl EmuView {
     /// has no window to tunnel into (its pad reads egui key state
     /// directly), so the flag only ever clears there.
     pub fn toggle_input_tunnel(&mut self) {
-        if matches!(self.session, Some(Session::Psx(_) | Session::Cps(_) | Session::Nes(_))) {
+        if matches!(self.session, Some(Session::Psx(_) | Session::Cps(_) | Session::Nes(_) | Session::Snes(_))) {
             self.input_tun = false;
             return;
         }
@@ -1718,6 +1730,8 @@ impl EmuView {
         // goes to RetroArch.
         if matches!(handler.as_deref(), Some(ARUANCPSX_HANDLER | ARUANNEX_HANDLER)) {
             let nes = handler.as_deref() == Some(ARUANNEX_HANDLER);
+            // One handler, two consoles: the section picks the core.
+            let snes = nes && self.loaded_key.as_deref() == Some(SNES_SECTION);
             let pinned = self
                 .loaded_key
                 .as_deref()
@@ -1728,7 +1742,13 @@ impl EmuView {
             let (tx, rx) = mpsc::channel();
             let g = game.to_path_buf();
             std::thread::spawn(move || {
-                let s = if nes { nes::Session::start(&g).map(Session::Nes) } else { cps::Session::start(&g).map(Session::Cps) };
+                let s = if snes {
+                    snes::Session::start(&g).map(Session::Snes)
+                } else if nes {
+                    nes::Session::start(&g).map(Session::Nes)
+                } else {
+                    cps::Session::start(&g).map(Session::Cps)
+                };
                 let _ = tx.send(s);
             });
             self.launch_rx = Some(rx);
@@ -2378,6 +2398,14 @@ pub fn view(
         nes_pad_input(
             ui,
             ns,
+            interactive && cap_a > 0.5,
+            &mut emu.tun_sent,
+            &mut emu.pad_note,
+        );
+    } else if let Some(Session::Snes(ss)) = emu.session.as_mut() {
+        snes_pad_input(
+            ui,
+            ss,
             interactive && cap_a > 0.5,
             &mut emu.tun_sent,
             &mut emu.pad_note,
@@ -3898,6 +3926,44 @@ fn nes_pad_input(
     let (bits, turbo) = pad_keys(ui);
     // F9: debug dump of the current frame (state + views + report) to
     // %TEMP%/aes_nes_dumps — the path follows as a note.
+    if ui.input(|i| i.key_pressed(egui::Key::F9)) {
+        session.request_dump();
+        *note = Some(("Saving debug dump…".to_string(), std::time::Instant::now()));
+    }
+    if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::R)) {
+        session.request_reset();
+        *note = Some(("Reset".to_string(), std::time::Instant::now()));
+    }
+    state_keys(ui, &*session, note);
+    let bits = bits | pad_bits;
+    *sent += bits.count_ones();
+    session.set_pad_bits(bits);
+    session.set_turbo(turbo);
+    consume_pad_keys(ui);
+}
+
+/// The embedded SNES's pad: the shared keyboard/gamepad map (Z / X / A /
+/// S = B / A / Y / X, Q / W = L / R, Enter / Backspace = Start / Select),
+/// F9 for a debug dump and Ctrl+R for the console's reset button.
+fn snes_pad_input(
+    ui: &egui::Ui,
+    session: &mut snes::Session,
+    active: bool,
+    sent: &mut u32,
+    note: &mut Option<(String, std::time::Instant)>,
+) {
+    if let Some(n) = session.gamepad.pump() {
+        *note = Some((n, std::time::Instant::now()));
+    }
+    let pad_bits = session.gamepad.bits();
+    if !active {
+        session.set_pad_bits(0);
+        session.set_turbo(false);
+        return;
+    }
+    let (bits, turbo) = pad_keys(ui);
+    // F9: debug dump of the current frame (state + views + report) to
+    // %TEMP%/aes_snes_dumps — the path follows as a note.
     if ui.input(|i| i.key_pressed(egui::Key::F9)) {
         session.request_dump();
         *note = Some(("Saving debug dump…".to_string(), std::time::Instant::now()));
@@ -6027,7 +6093,9 @@ pub fn settings_tab(
                         painter.with_clip_rect(ebox).text(
                             Pos2::new(ebox.min.x, ebox.center().y),
                             Align2::LEFT_CENTER,
-                            if ehandler == ARUANNEX_HANDLER {
+                            if ehandler == ARUANNEX_HANDLER && key == SNES_SECTION {
+                                "Runs SNES games in-process. As the unpinned default, coprocessor carts it can't run yet launch through RetroArch."
+                            } else if ehandler == ARUANNEX_HANDLER {
                                 "Runs NES games in-process. As the unpinned default, games it can't run launch through RetroArch."
                             } else {
                                 "Runs CPS-1/2/3 sets in-process. As the unpinned default, other sets launch through RetroArch."
@@ -7441,6 +7509,29 @@ mod tests {
         emu.launch(&cfg, &game);
         assert_eq!(emu.embedded_fallback, None, "pinned: no silent handler switch");
         let _ = emu.launch_rx.take().unwrap().recv();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// SNES defaults to AruanNEX too (the section picks the SNES core);
+    /// unpinned, a cart it can't run (coprocessor games) falls back to
+    /// RetroArch.
+    #[test]
+    fn snes_defaults_to_embedded_nex_with_retroarch_fallback() {
+        assert_eq!(fallback_handler(SNES_SECTION), Some(ARUANNEX_HANDLER));
+        assert_eq!(embedded_handler(SNES_SECTION).map(|e| e.0), Some(ARUANNEX_HANDLER));
+        assert_eq!(card_body_h(SNES_SECTION), 228.0 + 104.0);
+        let dir = std::env::temp_dir().join(format!("aes_snes_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let game = dir.join("notsnes.sfc");
+        std::fs::write(&game, b"not an image").unwrap();
+        let cfg = settings::Emulation::default();
+        let mut emu = EmuView::new();
+        emu.loaded_key = Some(SNES_SECTION.to_string());
+        assert_eq!(emu.active_handler(&cfg).as_deref(), Some(ARUANNEX_HANDLER));
+        emu.launch(&cfg, &game);
+        assert_eq!(emu.embedded_fallback.as_deref(), Some(game.as_path()));
+        let res = emu.launch_rx.take().expect("worker started").recv().unwrap();
+        assert!(res.is_err(), "a non-SNES file must be refused (→ RetroArch)");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

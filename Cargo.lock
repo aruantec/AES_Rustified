@@ -384,17 +384,27 @@ dependencies = [
 [[package]]
 name = "aruannex"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_NEX?branch=main#2c15714b7116ccec876233713508cc19f68b5cbb"
+source = "git+https://github.com/aruantec/AES_NEX?branch=main#95daeecd83cf18daae1e532a7d9b583e55d9788f"
 dependencies = [
  "aruannex-6502",
+ "aruannex-65816",
  "aruannex-snap",
+ "aruannex-spc700",
  "zip",
 ]
 
 [[package]]
 name = "aruannex-6502"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_NEX?branch=main#2c15714b7116ccec876233713508cc19f68b5cbb"
+source = "git+https://github.com/aruantec/AES_NEX?branch=main#95daeecd83cf18daae1e532a7d9b583e55d9788f"
+dependencies = [
+ "aruannex-snap",
+]
+
+[[package]]
+name = "aruannex-65816"
+version = "0.1.0"
+source = "git+https://github.com/aruantec/AES_NEX?branch=main#95daeecd83cf18daae1e532a7d9b583e55d9788f"
 dependencies = [
  "aruannex-snap",
 ]
@@ -402,7 +412,15 @@ dependencies = [
 [[package]]
 name = "aruannex-snap"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_NEX?branch=main#2c15714b7116ccec876233713508cc19f68b5cbb"
+source = "git+https://github.com/aruantec/AES_NEX?branch=main#95daeecd83cf18daae1e532a7d9b583e55d9788f"
+
+[[package]]
+name = "aruannex-spc700"
+version = "0.1.0"
+source = "git+https://github.com/aruantec/AES_NEX?branch=main#95daeecd83cf18daae1e532a7d9b583e55d9788f"
+dependencies = [
+ "aruannex-snap",
+]
 
 [[package]]
 name = "aruanpsx"
