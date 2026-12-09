@@ -147,6 +147,7 @@ dependencies = [
 name = "aes_rustified"
 version = "0.1.1"
 dependencies = [
+ "aruancpsx",
  "aruanpsx",
  "bytemuck",
  "calloop 0.14.5",
@@ -326,6 +327,57 @@ name = "arrayvec"
 version = "0.7.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
+
+[[package]]
+name = "aruan-m68k"
+version = "0.1.0"
+source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#e384bfbd679cb1fd1dfd776fcb2c04fcdf44f8de"
+dependencies = [
+ "aruan-snap",
+]
+
+[[package]]
+name = "aruan-sh2"
+version = "0.1.0"
+source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#e384bfbd679cb1fd1dfd776fcb2c04fcdf44f8de"
+dependencies = [
+ "aruan-snap",
+]
+
+[[package]]
+name = "aruan-snap"
+version = "0.1.0"
+source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#e384bfbd679cb1fd1dfd776fcb2c04fcdf44f8de"
+
+[[package]]
+name = "aruan-sound"
+version = "0.1.0"
+source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#e384bfbd679cb1fd1dfd776fcb2c04fcdf44f8de"
+dependencies = [
+ "aruan-snap",
+]
+
+[[package]]
+name = "aruan-z80"
+version = "0.1.0"
+source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#e384bfbd679cb1fd1dfd776fcb2c04fcdf44f8de"
+dependencies = [
+ "aruan-snap",
+]
+
+[[package]]
+name = "aruancpsx"
+version = "0.1.0"
+source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#e384bfbd679cb1fd1dfd776fcb2c04fcdf44f8de"
+dependencies = [
+ "aruan-m68k",
+ "aruan-sh2",
+ "aruan-snap",
+ "aruan-sound",
+ "aruan-z80",
+ "crc32fast",
+ "zip",
+]
 
 [[package]]
 name = "aruanpsx"

@@ -25,6 +25,7 @@ mod taskbar;
 mod shadertoy;
 mod shared_tex;
 mod spectrum_bar;
+mod stream_resolve;
 mod tag_editor;
 mod transport;
 mod updater;
@@ -2230,6 +2231,13 @@ impl AesRustApp {
                             cancel.clone(),
                         ));
                         self.waveform_cancel = Some(cancel);
+                        if let Some(next) = prefetch_target(
+                            &self.carousel,
+                            &path,
+                            self.transport.repeat,
+                        ) {
+                            stream_resolve::prefetch(&next);
+                        }
                     } else {
                         self.waveform_loading = false;
                     }
@@ -2362,38 +2370,9 @@ impl AesRustApp {
             std::thread::Builder::new()
                 .name("aes-stream-resolve".into())
                 .spawn(move || {
-                    let one = |sel: &str, prof: ytdlp::ExtractorProfile| {
-                        ytdlp::stream_urls(&url, sel, prof)
-                            .ok()
-                            .and_then(|v| v.into_iter().next())
-                    };
-                    // Symphonia has no Opus decoder, so
-                    // `bestaudio` (YT's webm/opus) is
-                    // useless to us — prefer m4a/AAC, then
-                    // any non-opus direct-progressive
-                    // stream (protocol^=http also excludes
-                    // HLS/DASH manifests symphonia can't
-                    // parse). `best` muxed last resort.
-                    let sel = "ba[ext=m4a][protocol^=http]/ba[acodec!=opus][protocol^=http]/b[protocol^=http]";
-                    // The android_music family serves audio-only
-                    // itags without the sign-in gate that now hits
-                    // the web/tv default clients — lead with it for
-                    // audio resolves (bot-checked IPs fail Default
-                    // entirely). Default is the retry, Unrestricted
-                    // last; a non-audio first hit still survives as
-                    // the muxed fallback.
-                    let first = one(sel, ytdlp::ExtractorProfile::AndroidMusic);
-                    let stream = match &first {
-                        Some(u) if is_audio_mime(u) => first.clone(),
-                        _ => one(sel, ytdlp::ExtractorProfile::Default)
-                            .filter(|u| is_audio_mime(u))
-                            .or_else(|| one(sel, ytdlp::ExtractorProfile::Unrestricted)
-                                .filter(|u| is_audio_mime(u)))
-                            .or(first),
-                    };
-                    let stream = stream
-                        .or_else(|| one("b", ytdlp::ExtractorProfile::Default))
-                        .or_else(|| one("b", ytdlp::ExtractorProfile::Unrestricted));
+                    // Cached link (probed) / joined prefetch / fresh
+                    // yt-dlp chain — see `stream_resolve`.
+                    let stream = stream_resolve::resolve(&url);
                     // `dur=` rides the resolved media url — merge it
                     // into the item's cached metadata so the playlist
                     // duration column fills after a single resolve.
@@ -2604,16 +2583,23 @@ fn end_advance(
     }
 }
 
-/// Resolved googlevideo urls carry `mime=audio%2F…` for audio-only
-/// streams and `mime=video%2F…` for muxed — the latter's embedded
-/// track can be HE-AAC, which symphonia can't decode, so audio-only
-/// results are strongly preferred.
-/// Decodable-audio check on a resolved googlevideo URL: the mime must
-/// be audio/* AND not webm — webm audio itags are Opus, which
-/// symphonia has no decoder for (a "resolves fine, plays nothing"
-/// failure; the muxed `b` fallback carries mp4/AAC instead).
-fn is_audio_mime(url: &str) -> bool {
-    url.contains("mime=audio") && !url.contains("webm")
+/// The URL item to resolve ahead while `cur` plays: the one Next /
+/// auto-advance would start (`end_advance`'s step; RepeatAll wraps).
+/// RepeatOne rewinds — nothing to fetch — and local files need no
+/// resolve. Returned as the cleaned link the play-time resolve keys on.
+fn prefetch_target(
+    carousel: &carousel::Carousel,
+    cur: &std::path::Path,
+    repeat: transport::RepeatMode,
+) -> Option<String> {
+    if repeat == transport::RepeatMode::One {
+        return None;
+    }
+    let next = carousel.step_path(cur, 1, repeat == transport::RepeatMode::All)?;
+    if next == cur || !library::is_url(&next) {
+        return None;
+    }
+    Some(ytdlp::clean_video_link(&next.to_string_lossy()))
 }
 
 /// Whether the end-of-track check may run this tick. While a play is
@@ -10957,27 +10943,5 @@ mod tests {
             .data_mut(|d| d.get_temp::<FsInflate>(fs_anim_id()))
             .is_some_and(|a| !a.entering));
         out.textures_delta.clear();
-    }
-
-    /// The SABR-experiment regression: under the android client
-    /// profile YouTube strips audio-only format URLs, so the selector
-    /// falls to `b` (muxed) whose embedded audio can be HE-AAC —
-    /// symphonia can't decode it. The resolver retries unrestricted
-    /// clients and prefers audio-mime results; `is_audio_mime` is the
-    /// discriminator. Webm audio is Opus — also undecodable — so the
-    /// gate rejects it too (muxed mp4/AAC via the `b` fallback is the
-    /// playable last resort).
-    #[test]
-    fn audio_mime_prefers_audio_only_streams() {
-        assert!(is_audio_mime(
-            "https://rr2---sn-x.googlevideo.com/videoplayback?expire=1&mime=audio%2Fmp4&clen=100"
-        ));
-        assert!(!is_audio_mime(
-            "https://x/videoplayback?mime=audio%2Fwebm&foo=bar"
-        ));
-        assert!(!is_audio_mime(
-            "https://x/videoplayback?mime=video%2Fmp4&clen=100"
-        ));
-        assert!(!is_audio_mime("https://x/manifest.m3u8"));
     }
 }

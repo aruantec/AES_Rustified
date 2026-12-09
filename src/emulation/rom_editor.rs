@@ -536,7 +536,8 @@ impl RomEditor {
         emu_meta::prune_meta_images(&self.path, &keep);
         // Fields the editor doesn't own but must not clear on save
         // (Lacrima's CopyPreservedCacheFieldsFrom): the locked
-        // pillarbox crop written by the capture context menu.
+        // pillarbox crop written by the capture context menu, and the
+        // embedded arcade core's screen rotation.
         let prev = emu_meta::load_meta(&self.path).unwrap_or_default();
         let doc = emu_meta::RomMetaDoc {
             title: self.title.trim().to_string(),
@@ -555,6 +556,9 @@ impl RomEditor {
             crop_left: prev.crop_left,
             crop_right: prev.crop_right,
             crop_fw: prev.crop_fw,
+            // Screen rotation (embedded arcade core) — same rule.
+            screen_rotation: prev.screen_rotation,
+            detected_rotation: prev.detected_rotation,
             images: refs,
         };
         emu_meta::save_meta(&self.path, &doc).map_err(|e| format!("Save failed: {e}"))

@@ -4603,6 +4603,11 @@ pub struct RomMetaDoc {
     pub crop_left: u32,
     pub crop_right: u32,
     pub crop_fw: u32,
+    /// Embedded arcade core screen rotation — `ROTATION_*`. The user
+    /// choice wins; `detected_rotation` caches the core's own verdict
+    /// so the next launch starts in the right orientation.
+    pub screen_rotation: u8,
+    pub detected_rotation: u8,
     /// Non-cover images — `file` is the `<key>.k<n>` payload name.
     pub images: Vec<MetaImageRef>,
 }
@@ -4681,6 +4686,35 @@ pub fn save_locked_crop(rom: &Path, left: u32, right: u32, frame_width: u32) {
     doc.crop_right = right;
     doc.crop_fw = frame_width;
     let _ = save_meta(rom, &doc);
+}
+
+/// Screen rotation values: unset/auto, horizontal, vertical.
+pub const ROTATION_AUTO: u8 = 0;
+pub const ROTATION_H: u8 = 1;
+pub const ROTATION_V: u8 = 2;
+
+/// `(user choice, detected)` rotation for a ROM — both `ROTATION_AUTO`
+/// when nothing is stored.
+pub fn rotation(rom: &Path) -> (u8, u8) {
+    load_meta(rom).map_or((ROTATION_AUTO, ROTATION_AUTO), |m| {
+        (m.screen_rotation.min(ROTATION_V), m.detected_rotation.min(ROTATION_V))
+    })
+}
+
+pub fn save_rotation(rom: &Path, choice: u8) {
+    let mut doc = load_meta(rom).unwrap_or_default();
+    if doc.screen_rotation != choice {
+        doc.screen_rotation = choice;
+        let _ = save_meta(rom, &doc);
+    }
+}
+
+pub fn save_detected_rotation(rom: &Path, detected: u8) {
+    let mut doc = load_meta(rom).unwrap_or_default();
+    if doc.detected_rotation != detected {
+        doc.detected_rotation = detected;
+        let _ = save_meta(rom, &doc);
+    }
 }
 
 pub fn clear_locked_crop(rom: &Path) {

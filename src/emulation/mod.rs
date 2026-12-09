@@ -11,6 +11,7 @@ pub mod emu_dl;
 pub mod emu_meta;
 pub mod libretro;
 pub mod pillarbox;
+pub mod cps;
 pub mod psx;
 pub mod psx_gpu;
 pub mod rom_editor;
@@ -94,6 +95,9 @@ const GBA_SECTION: &str = "GBA";
 const PSP_SECTION: &str = "PSP";
 const SATURN_SECTION: &str = "SATURN";
 const FBN_SECTION: &str = "FBN";
+/// The embedded in-process CPS-1 core — no exe, no firmware. Sets it
+/// can't assemble fall back to RetroArch unless it was pinned.
+const ARUANCPSX_HANDLER: &str = "aruancpsx";
 const ARCADE_SECTION: &str = "ARCADE";
 const RETROARCH_HANDLER: &str = "retroarch";
 
@@ -310,6 +314,7 @@ fn fallback_handler(key: &str) -> Option<&'static str> {
         PS3_SECTION => RPCS3_HANDLER,
         PS4_SECTION => SHADPS4_HANDLER,
         PSX_SECTION => ARUANPSX_HANDLER,
+        FBN_SECTION => ARUANCPSX_HANDLER,
         PS2_SECTION => PCSX2_HANDLER,
         GCN_SECTION | WII_SECTION => DOLPHIN_HANDLER,
         WIIU_SECTION => CEMU_HANDLER,
@@ -322,7 +327,6 @@ fn fallback_handler(key: &str) -> Option<&'static str> {
         | GBA_SECTION
         | PSP_SECTION
         | SATURN_SECTION
-        | FBN_SECTION
         | ARCADE_SECTION => RETROARCH_HANDLER,
         _ => return None,
     })
@@ -357,7 +361,7 @@ fn aes_icon_rgba() -> Vec<u8> {
 /// app, no executable) — its section shows the AES icon on the setup
 /// tile, which is display-only: there is nothing to launch.
 fn is_builtin_handler(handler: &str) -> bool {
-    handler == ARUANPSX_HANDLER
+    handler == ARUANPSX_HANDLER || handler == ARUANCPSX_HANDLER
 }
 
 /// The embedded (in-process) handler a section card offers above
@@ -366,9 +370,62 @@ fn is_builtin_handler(handler: &str) -> bool {
 fn embedded_handler(key: &str) -> Option<(&'static str, &'static str)> {
     match key {
         PSX_SECTION => Some((ARUANPSX_HANDLER, "AruanPSX")),
+        FBN_SECTION => Some((ARUANCPSX_HANDLER, "AruanCPSX")),
         _ => None,
     }
 }
+
+/// Unscaled body height of an expanded section card. RetroArch cards
+/// carry the core selector (one row more than the plain handler
+/// row); an embedded core adds its own row (104px) above the managed
+/// one — the bottom-pinned status/hint slots need the room or they
+/// land on the buttons.
+fn card_body_h(key: &str) -> f32 {
+    let Some(spec) = handler_spec(key) else {
+        return 74.0;
+    };
+    let base = if spec.handler == RETROARCH_HANDLER && libretro::Section::from_key(key).is_some() {
+        228.0
+    } else {
+        196.0
+    };
+    base + if embedded_handler(key).is_some() { 104.0 } else { 0.0 }
+}
+
+/// Nine per-game savestate slots served by an embedded core's worker
+/// (requests run between emulated frames).
+pub trait StateSlots {
+    fn quick_slot(&self) -> u8;
+    fn set_quick_slot(&self, n: u8);
+    /// Age of a slot's file, `None` when empty.
+    fn state_age(&self, slot: u8) -> Option<std::time::Duration>;
+    fn request_state(&self, req: psx::StateReq);
+    fn take_state_msg(&self) -> Option<String>;
+}
+
+macro_rules! state_slots {
+    ($t:ty) => {
+        impl StateSlots for $t {
+            fn quick_slot(&self) -> u8 {
+                <$t>::quick_slot(self)
+            }
+            fn set_quick_slot(&self, n: u8) {
+                <$t>::set_quick_slot(self, n)
+            }
+            fn state_age(&self, slot: u8) -> Option<std::time::Duration> {
+                <$t>::state_age(self, slot)
+            }
+            fn request_state(&self, req: psx::StateReq) {
+                <$t>::request_state(self, req)
+            }
+            fn take_state_msg(&self) -> Option<String> {
+                <$t>::take_state_msg(self)
+            }
+        }
+    };
+}
+state_slots!(psx::Session);
+state_slots!(cps::Session);
 
 /// A running session — an external emulator process captured via
 /// WGC (Windows) or the nested compositor, or the embedded AruanPSX
@@ -377,6 +434,7 @@ fn embedded_handler(key: &str) -> Option<(&'static str, &'static str)> {
 pub enum Session {
     External(xenia::Session),
     Psx(psx::Session),
+    Cps(cps::Session),
 }
 
 impl Session {
@@ -384,6 +442,7 @@ impl Session {
         match self {
             Self::External(s) => &s.game,
             Self::Psx(s) => &s.game,
+            Self::Cps(s) => &s.game,
         }
     }
 
@@ -391,6 +450,7 @@ impl Session {
         match self {
             Self::External(s) => s.status(),
             Self::Psx(s) => s.status(),
+            Self::Cps(s) => s.status(),
         }
     }
 
@@ -398,6 +458,7 @@ impl Session {
         match self {
             Self::External(s) => s.frames(),
             Self::Psx(s) => s.frames(),
+            Self::Cps(s) => s.frames(),
         }
     }
 
@@ -405,6 +466,7 @@ impl Session {
         match self {
             Self::External(s) => s.gpu_state(),
             Self::Psx(s) => s.gpu_state(),
+            Self::Cps(s) => s.gpu_state(),
         }
     }
 
@@ -412,6 +474,7 @@ impl Session {
         match self {
             Self::External(s) => s.render(),
             Self::Psx(s) => s.render(),
+            Self::Cps(s) => s.render(),
         }
     }
 
@@ -419,6 +482,7 @@ impl Session {
         match self {
             Self::External(s) => s.stop(),
             Self::Psx(s) => s.stop(),
+            Self::Cps(s) => s.stop(),
         }
     }
 
@@ -426,6 +490,7 @@ impl Session {
         match self {
             Self::External(s) => s.set_paused(on),
             Self::Psx(s) => s.set_paused(on),
+            Self::Cps(s) => s.set_paused(on),
         }
     }
 
@@ -433,6 +498,7 @@ impl Session {
         match self {
             Self::External(s) => s.is_paused(),
             Self::Psx(s) => s.is_paused(),
+            Self::Cps(s) => s.is_paused(),
         }
     }
 
@@ -442,7 +508,7 @@ impl Session {
     pub fn embedded(&self) -> bool {
         match self {
             Self::External(s) => s.embedded(),
-            Self::Psx(_) => true,
+            Self::Psx(_) | Self::Cps(_) => true,
         }
     }
 
@@ -450,6 +516,7 @@ impl Session {
         match self {
             Self::External(s) => s.finished(),
             Self::Psx(s) => s.finished(),
+            Self::Cps(s) => s.finished(),
         }
     }
 
@@ -458,7 +525,25 @@ impl Session {
     pub fn external(&self) -> Option<&xenia::Session> {
         match self {
             Self::External(s) => Some(s),
-            Self::Psx(_) => None,
+            Self::Psx(_) | Self::Cps(_) => None,
+        }
+    }
+
+    /// The embedded cores' savestate slots — the context menu's
+    /// Save/Load State entries and the F5-F7 keys.
+    pub fn states(&self) -> Option<&dyn StateSlots> {
+        match self {
+            Self::Psx(s) => Some(s),
+            Self::Cps(s) => Some(s),
+            Self::External(_) => None,
+        }
+    }
+
+    /// The embedded CPS-1 session — the screen-rotation menu.
+    pub fn cps(&self) -> Option<&cps::Session> {
+        match self {
+            Self::Cps(s) => Some(s),
+            _ => None,
         }
     }
 
@@ -476,7 +561,7 @@ impl Session {
     pub fn send_activation(&self) -> usize {
         match self {
             Self::External(s) => s.send_activation(),
-            Self::Psx(_) => 0,
+            Self::Psx(_) | Self::Cps(_) => 0,
         }
     }
 }
@@ -992,6 +1077,10 @@ pub struct EmuView {
     /// closes the running emulator; it fires once the old session is
     /// fully gone (TryLaunchPendingEmulatorRequest).
     pending_launch: Option<PathBuf>,
+    /// An in-flight AruanCPSX launch that came from the FBN section's
+    /// implicit default — if the core refuses the set, the same game
+    /// relaunches through RetroArch instead of showing the error.
+    cps_fallback: Option<PathBuf>,
     /// Input tunnel — pointer/keys over the capture forward to the
     /// hidden emulator window via PostMessage so its own UI (Xenia's
     /// sign-in prompts etc.) is reachable. Session-only; Esc or the
@@ -1146,6 +1235,7 @@ impl EmuView {
             reboot: false,
             close_req: false,
             pending_launch: None,
+            cps_fallback: None,
             input_tun: false,
             tun_map: None,
             client_uv: None,
@@ -1285,7 +1375,7 @@ impl EmuView {
     /// has no window to tunnel into (its pad reads egui key state
     /// directly), so the flag only ever clears there.
     pub fn toggle_input_tunnel(&mut self) {
-        if matches!(self.session, Some(Session::Psx(_))) {
+        if matches!(self.session, Some(Session::Psx(_) | Session::Cps(_))) {
             self.input_tun = false;
             return;
         }
@@ -1545,6 +1635,13 @@ impl EmuView {
     /// `CanLaunchCurrentSectionHandlerSetup` re-query shape).
     fn setup_exe(&mut self, cfg: &settings::Emulation) -> Option<PathBuf> {
         let handler = self.active_handler(cfg)?;
+        self.handler_exe(cfg, handler)
+    }
+
+    /// `setup_exe` for an explicit handler id (the launch path may
+    /// run a handler other than the section default — the AruanCPSX
+    /// → RetroArch fallback).
+    fn handler_exe(&mut self, cfg: &settings::Emulation, handler: String) -> Option<PathBuf> {
         // A built-in core's "path" is its firmware (the PSX BIOS) — it
         // existed, so it used to resolve as the setup "exe": no icon,
         // and a click tried to launch the BIOS file.
@@ -1571,8 +1668,8 @@ impl EmuView {
                     CEMU_HANDLER => emu_dl::cemu_exe(),
                     EDEN_HANDLER => emu_dl::eden_exe(),
                     RETROARCH_HANDLER => emu_dl::retroarch_exe(),
-                    // Built-in core — there's no executable at all.
-                    ARUANPSX_HANDLER => None,
+                    // Built-in cores — there's no executable at all.
+                    ARUANPSX_HANDLER | ARUANCPSX_HANDLER => None,
                     _ => None,
                 }
             };
@@ -1584,9 +1681,38 @@ impl EmuView {
     /// the render window, hides it, and starts WGC capture on a
     /// worker thread.
     pub fn launch(&mut self, cfg: &settings::Emulation, game: &Path) {
-        self.notice = None;
-        xenia::session_log(&format!("launch request game={}", game.display()));
         let handler = self.active_handler(cfg);
+        self.launch_with(cfg, game, handler);
+    }
+
+    /// `launch` with an explicit handler — the AruanCPSX→RetroArch
+    /// fallback relaunches through here.
+    fn launch_with(&mut self, cfg: &settings::Emulation, game: &Path, handler: Option<String>) {
+        self.notice = None;
+        self.cps_fallback = None;
+        xenia::session_log(&format!(
+            "launch request game={} handler={handler:?}",
+            game.display()
+        ));
+        // Embedded AruanCPSX — no exe, no firmware. Unpinned (the FBN
+        // fallback default), a set it can't run goes to RetroArch.
+        if handler.as_deref() == Some(ARUANCPSX_HANDLER) {
+            let pinned = self
+                .loaded_key
+                .as_deref()
+                .is_some_and(|k| cfg.default_handlers.contains_key(k));
+            if !pinned {
+                self.cps_fallback = Some(game.to_path_buf());
+            }
+            let (tx, rx) = mpsc::channel();
+            let g = game.to_path_buf();
+            std::thread::spawn(move || {
+                let _ = tx.send(cps::Session::start(&g).map(Session::Cps));
+            });
+            self.launch_rx = Some(rx);
+            self.notice = Some("Preparing AruanCPSX…".into());
+            return;
+        }
         // Embedded AruanPSX — the core runs in-process: no exe to
         // resolve, no window to hide or capture. The BIOS dump is
         // the only external dependency.
@@ -1630,7 +1756,7 @@ impl EmuView {
             xenia::Kind::RetroArch => "RetroArch",
             xenia::Kind::Decomp => "game",
         };
-        let Some(exe) = self.setup_exe(cfg) else {
+        let Some(exe) = handler.clone().and_then(|h| self.handler_exe(cfg, h)) else {
             self.notice = Some(format!(
                 "No {name} executable — set a path or press Download in Settings → Emulation"
             ));
@@ -1882,6 +2008,7 @@ pub fn view(
     if let Some(rx) = &emu.launch_rx {
         match rx.try_recv() {
             Ok(Ok(s)) => {
+                emu.cps_fallback = None;
                 // ReloadArcadeLockedPillarboxCropFromMetadata — the
                 // per-ROM locked crop wins over auto-detection.
                 emu.fx.pillar_lock = crate::emulation::emu_meta::locked_crop(s.game());
@@ -1914,8 +2041,14 @@ pub fn view(
             }
             Ok(Err(e)) => {
                 xenia::session_log(&format!("launch failed: {e}"));
-                emu.notice = Some(e);
                 emu.launch_rx = None;
+                if let Some(game) = emu.cps_fallback.take() {
+                    // Unpinned FBN default: AruanCPSX only covers
+                    // CPS-1 — everything else is RetroArch's.
+                    emu.launch_with(cfg, &game, Some(RETROARCH_HANDLER.to_string()));
+                } else {
+                    emu.notice = Some(e);
+                }
             }
             Err(mpsc::TryRecvError::Empty) => ui.ctx().request_repaint(),
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -2211,6 +2344,14 @@ pub fn view(
             &mut emu.tun_sent,
             &mut emu.pad_note,
         );
+    } else if let Some(Session::Cps(cs)) = emu.session.as_mut() {
+        cps_pad_input(
+            ui,
+            cs,
+            interactive && cap_a > 0.5,
+            &mut emu.tun_sent,
+            &mut emu.pad_note,
+        );
     } else {
         tunnel_input(
             ui,
@@ -2270,9 +2411,9 @@ pub fn view(
                     }
                 }
             });
-            // Embedded core: nine savestate slots per game, stored next
-            // to the disc image.
-            if let Some(px) = emu.session.as_ref().and_then(Session::psx) {
+            // Embedded cores: nine savestate slots per game, stored
+            // next to the disc image / romset.
+            if let Some(px) = emu.session.as_ref().and_then(Session::states) {
                 for (save, title) in [(true, "Save State"), (false, "Load State")] {
                     ui.menu_button(title, |ui| {
                         let quick = px.quick_slot();
@@ -2296,6 +2437,29 @@ pub fn view(
                         }
                     });
                 }
+            }
+            // Embedded arcade core: vertical-cabinet games are detected
+            // from their own text layer (Auto); the choice persists
+            // per game in its .meta.
+            if let Some(cs) = emu.session.as_ref().and_then(Session::cps) {
+                use emu_meta::{ROTATION_AUTO, ROTATION_H, ROTATION_V};
+                ui.menu_button("Screen Rotation", |ui| {
+                    let auto = match cs.detected_rotation() {
+                        ROTATION_V => "Auto (vertical)",
+                        ROTATION_H => "Auto (horizontal)",
+                        _ => "Auto (detecting…)",
+                    };
+                    for (v, label) in [
+                        (ROTATION_AUTO, auto),
+                        (ROTATION_H, "Horizontal (as drawn)"),
+                        (ROTATION_V, "Vertical (rotated)"),
+                    ] {
+                        if ui.selectable_label(cs.rotation() == v, label).clicked() {
+                            cs.set_rotation(v);
+                            ui.close();
+                        }
+                    }
+                });
             }
             // Embedded core only — the host-GPU backend renders at
             // the chosen internal scale; 1x is the native CPU path.
@@ -3505,7 +3669,6 @@ fn psx_pad_input(
     sent: &mut u32,
     note: &mut Option<(String, std::time::Instant)>,
 ) {
-    use aruanpsx::buttons as b;
     // Pump gilrs every frame regardless of the active gate — its
     // button state only refreshes on next_event, and connect/
     // disconnect notes must fire while paused or tunnel-off too.
@@ -3518,7 +3681,27 @@ fn psx_pad_input(
         session.set_turbo(false);
         return;
     }
-    let (bits, turbo) = ui.input(|i| {
+    let (bits, turbo) = pad_keys(ui);
+    // F9: write the next few GPU frames to %TEMP%es_psx_dumps so a
+    // rendering glitch can be replayed offline.
+    if ui.input(|i| i.key_pressed(egui::Key::F9)) {
+        psx::request_dump(4);
+        *note = Some(("Saving GPU frame dump…".to_string(), std::time::Instant::now()));
+    }
+    state_keys(ui, &*session, note);
+    let bits = bits | pad_bits;
+    *sent += bits.count_ones();
+    session.set_pad_bits(bits);
+    session.set_turbo(turbo);
+    consume_pad_keys(ui);
+}
+
+/// Keyboard → PSX-pad bits (active-high `aruanpsx::buttons`) plus the
+/// Tab fast-forward flag. Shared by both embedded cores — the CPS
+/// session remaps the same bits onto its arcade panel.
+fn pad_keys(ui: &egui::Ui) -> (u16, bool) {
+    use aruanpsx::buttons as b;
+    ui.input(|i| {
         let d = |k: egui::Key| i.keys_down.contains(&k);
         let mut bits = 0u16;
         for (k, m) in [
@@ -3542,39 +3725,12 @@ fn psx_pad_input(
             }
         }
         (bits, d(egui::Key::Tab))
-    });
-    // F9: write the next few GPU frames to %TEMP%es_psx_dumps so a
-    // rendering glitch can be replayed offline.
-    if ui.input(|i| i.key_pressed(egui::Key::F9)) {
-        psx::request_dump(4);
-        *note = Some(("Saving GPU frame dump…".to_string(), std::time::Instant::now()));
-    }
-    // F5 save / F7 load the quick slot, F6 cycles it (1..=9).
-    let (f5, f6, f7) = ui.input(|i| {
-        (
-            i.key_pressed(egui::Key::F5),
-            i.key_pressed(egui::Key::F6),
-            i.key_pressed(egui::Key::F7),
-        )
-    });
-    if f6 {
-        let n = session.quick_slot() % psx::STATE_SLOTS + 1;
-        session.set_quick_slot(n);
-        *note = Some((format!("State slot {n}"), std::time::Instant::now()));
-    }
-    if f5 {
-        session.request_state(psx::StateReq::Save(session.quick_slot()));
-    }
-    if f7 {
-        session.request_state(psx::StateReq::Load(session.quick_slot()));
-    }
-    if let Some(m) = session.take_state_msg() {
-        *note = Some((m, std::time::Instant::now()));
-    }
-    let bits = bits | pad_bits;
-    *sent += bits.count_ones();
-    session.set_pad_bits(bits);
-    session.set_turbo(turbo);
+    })
+}
+
+/// While an embedded core owns input, its keys must not fire app
+/// shortcuts underneath.
+fn consume_pad_keys(ui: &egui::Ui) {
     // Same shortcut suppression as the PostMessage tunnel — while
     // the game owns input, app shortcuts must not fire underneath.
     // Esc stays: it releases the tunnel via the global chain.
@@ -3608,6 +3764,85 @@ fn psx_pad_input(
         ] {
             i.consume_key(egui::Modifiers::NONE, k);
         }
+    });
+}
+
+/// F5 save / F7 load the quick slot, F6 cycles it (1..=9) — both
+/// embedded cores; the worker's result message becomes the note.
+fn state_keys(
+    ui: &egui::Ui,
+    session: &dyn StateSlots,
+    note: &mut Option<(String, std::time::Instant)>,
+) {
+    let (f5, f6, f7) = ui.input(|i| {
+        (
+            i.key_pressed(egui::Key::F5),
+            i.key_pressed(egui::Key::F6),
+            i.key_pressed(egui::Key::F7),
+        )
+    });
+    if f6 {
+        let n = session.quick_slot() % psx::STATE_SLOTS + 1;
+        session.set_quick_slot(n);
+        *note = Some((format!("State slot {n}"), std::time::Instant::now()));
+    }
+    if f5 {
+        session.request_state(psx::StateReq::Save(session.quick_slot()));
+    }
+    if f7 {
+        session.request_state(psx::StateReq::Load(session.quick_slot()));
+    }
+    if let Some(m) = session.take_state_msg() {
+        *note = Some((m, std::time::Instant::now()));
+    }
+}
+
+/// The embedded CPS-1 core's input — same keys/pads as the PSX core
+/// (Z/X/A = buttons 1-3, Enter = start, Backspace = coin) plus the
+/// MAME/FBNeo coin/start keys 5/1; gamepad Select = coin, Start =
+/// start; same savestate keys.
+fn cps_pad_input(
+    ui: &egui::Ui,
+    session: &mut cps::Session,
+    active: bool,
+    sent: &mut u32,
+    note: &mut Option<(String, std::time::Instant)>,
+) {
+    if let Some(n) = session.gamepad.pump() {
+        *note = Some((n, std::time::Instant::now()));
+    }
+    let pad_bits = session.gamepad.bits();
+    if !active {
+        session.set_pad_bits(0);
+        session.set_turbo(false);
+        return;
+    }
+    let (mut bits, turbo) = pad_keys(ui);
+    // MAME/FBNeo defaults on top of the shared map: 5 = coin,
+    // 1 = 1P start (Backspace/Enter still work).
+    ui.input(|i| {
+        if i.keys_down.contains(&egui::Key::Num5) {
+            bits |= aruanpsx::buttons::SELECT;
+        }
+        if i.keys_down.contains(&egui::Key::Num1) {
+            bits |= aruanpsx::buttons::START;
+        }
+    });
+    // F9: debug dump of the current frame (state + layers + report)
+    // to %TEMP%/aes_cps_dumps — the path follows as a note.
+    if ui.input(|i| i.key_pressed(egui::Key::F9)) {
+        session.request_dump();
+        *note = Some(("Saving debug dump…".to_string(), std::time::Instant::now()));
+    }
+    state_keys(ui, &*session, note);
+    let bits = bits | pad_bits;
+    *sent += bits.count_ones();
+    session.set_pad_bits(bits);
+    session.set_turbo(turbo);
+    consume_pad_keys(ui);
+    ui.ctx().input_mut(|i| {
+        i.consume_key(egui::Modifiers::NONE, egui::Key::Num5);
+        i.consume_key(egui::Modifiers::NONE, egui::Key::Num1);
     });
 }
 
@@ -4188,6 +4423,15 @@ pub(crate) fn fx_stats_tick(fx: &mut CapFx, arrived: u64) {
     }
 }
 
+/// Whether pillarbox bars are detected on this session's frames.
+/// Embedded cores (AruanCPSX/AruanPSX) publish exactly the game's
+/// picture — there are no window bars to find, and dark intro/scene
+/// frames read as bars: the crop shrank and grew the width all the
+/// time. They only crop when the game has a locked crop.
+pub(crate) fn pillar_detection_active(wanted: bool, embedded: bool, locked: bool) -> bool {
+    wanted && (!embedded || locked)
+}
+
 /// Pillarbox detect + 6-frame debounce on a CPU-mirror frame —
 /// a locked crop wins outright (EnforceLockedArcadeCrop), otherwise
 /// the bars are measured (PillarboxBarDetector, aggressive profile)
@@ -4343,8 +4587,11 @@ fn draw_session(
     // shows where the frame's baked-in bars are cropped away, so an
     // active fill implies pillarbox detection even when "Remove side
     // pillars" is off (its effectiveEnableAutoCrop).
-    let pillar_active =
-        emu.render.remove_pillars || (letterbox_fill && emu.letterbox_tex.is_some());
+    let pillar_active = pillar_detection_active(
+        emu.render.remove_pillars || (letterbox_fill && emu.letterbox_tex.is_some()),
+        emu.session.as_ref().is_some_and(|s| s.embedded()),
+        emu.fx.pillar_lock.is_some(),
+    );
 
     let Some(session) = &emu.session else {
         emu.tun_map = None;
@@ -4821,9 +5068,18 @@ fn draw_session(
         }
     }
 
+    // First launch of a QSound set / Pang! 3: the worker is recovering
+    // the sound or game program's key — a progress card over the (still black)
+    // game screen instead of the generic launch text.
+    let preparing = session.cps().and_then(|c| c.preparing());
+    if let Some(p) = preparing {
+        let what = session.cps().map_or(cps::PREPARING_SOUND, |c| c.preparing_label());
+        draw_preparing_card(painter, rect, &game_name, what, p, alpha, s);
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+    }
     // Centered status — the launch gate while resolving, failure/
     // exit notices; nothing overlays a live capture.
-    let msg = match &status {
+    let msg = if preparing.is_some() { None } else { match &status {
         xenia::Status::Resolving => Some(format!("Launching {game_name}…")),
         xenia::Status::Failed(e) => Some(format!("Capture failed: {e}")),
         xenia::Status::Exited => Some("Emulator exited".into()),
@@ -4837,7 +5093,7 @@ fn draw_session(
                 Some(format!("{game_name} is running in its own window"))
             }
         }
-    };
+    } };
     if let Some(msg) = msg {
         painter.text(
             rect.center(),
@@ -4925,6 +5181,54 @@ fn pad_note_alpha(dt: f32) -> Option<f32> {
 /// a status line, optional GPU renderer/vendor, and the 520x40
 /// frametime polyline with 16.7/33.3 ms guides. Shared by the
 /// Emulation and Re/Decomp capture draws via `CapFx`.
+/// Geometry of the first-launch preparation card centred in the game
+/// viewport `rect`: (card, progress-bar track).
+fn preparing_card_rects(rect: Rect, s: f32) -> (Rect, Rect) {
+    let w = (460.0 * s).min(rect.width() - 32.0 * s).max(120.0 * s);
+    let card = Rect::from_center_size(rect.center(), Vec2::new(w, 132.0 * s));
+    let track = Rect::from_min_size(
+        Pos2::new(card.min.x + 24.0 * s, card.max.y - 36.0 * s),
+        Vec2::new(card.width() - 48.0 * s, 8.0 * s),
+    );
+    (card, track)
+}
+
+/// Centred card over the game viewport while a session prepares
+/// (QSound key recovery on a set's first launch): title, what is
+/// happening, a progress bar with percentage.
+fn draw_preparing_card(painter: &egui::Painter, rect: Rect, game: &str, what: &str, progress: f32, alpha: f32, s: f32) {
+    let (card, track) = preparing_card_rects(rect, s);
+    let a = |c: Color32| c.gamma_multiply(alpha);
+    painter.rect_filled(card, 12.0 * s, a(Color32::from_black_alpha(215)));
+    painter.rect_stroke(card, 12.0 * s, egui::Stroke::new(1.0 * s, a(Color32::from_white_alpha(28))), egui::StrokeKind::Inside);
+    let clip = painter.with_clip_rect(card);
+    clip.text(
+        Pos2::new(card.center().x, card.min.y + 30.0 * s),
+        Align2::CENTER_CENTER,
+        format!("Preparing {game}"),
+        FontId::proportional(20.0 * s),
+        a(Color32::from_gray(225)),
+    );
+    clip.text(
+        Pos2::new(card.center().x, card.min.y + 58.0 * s),
+        Align2::CENTER_CENTER,
+        what,
+        FontId::proportional(14.0 * s),
+        a(Color32::from_gray(150)),
+    );
+    let p = progress.clamp(0.0, 1.0);
+    painter.rect_filled(track, 4.0 * s, a(Color32::from_white_alpha(30)));
+    let fill = Rect::from_min_size(track.min, Vec2::new(track.width() * p, track.height()));
+    painter.rect_filled(fill, 4.0 * s, a(Color32::from_rgb(0x4C, 0x9E, 0xEB)));
+    clip.text(
+        Pos2::new(track.max.x, track.min.y - 6.0 * s),
+        Align2::RIGHT_BOTTOM,
+        format!("{:.0}%", p * 100.0),
+        FontId::proportional(13.0 * s),
+        a(Color32::from_gray(170)),
+    );
+}
+
 pub(crate) fn draw_stats_overlay(
     painter: &egui::Painter,
     rect: Rect,
@@ -5498,18 +5802,7 @@ pub fn settings_tab(
         // more row (the core selector pushes the buttons + status
         // slot down ~32px), so their body grows to match.
         let body_h = if open {
-            match handler_spec(key) {
-                Some(spec)
-                    if spec.handler == RETROARCH_HANDLER
-                        && libretro::Section::from_key(key).is_some() =>
-                {
-                    228.0 * s
-                }
-                // An embedded core adds a row above the managed one.
-                Some(_) if embedded_handler(key).is_some() => 300.0 * s,
-                Some(_) => 196.0 * s,
-                None => 74.0 * s,
-            }
+            card_body_h(key) * s
         } else {
             0.0
         };
@@ -5644,19 +5937,33 @@ pub fn settings_tab(
                         Pos2::new(inner.min.x + m, ry + 32.0 * s),
                         Vec2::new(inner.width() - m * 2.0, 26.0 * s),
                     );
-                    let entry = cfg.emulators.entry(ehandler.to_string()).or_default();
-                    crate::settings_text_box(
-                        &mut cui,
-                        &painter,
-                        ebox,
-                        entry,
-                        Some("PSX BIOS (scph*.bin) — or drop it in Emulators/PSX/AruanPSX/bios"),
-                        font14.clone(),
-                        Some(Color32::from_rgb(0x2B, 0x2B, 0x2B).gamma_multiply(0.4)),
-                        Color32::from_gray(105),
-                        t,
-                        s,
-                    );
+                    // Only AruanPSX needs a firmware file; AruanCPSX
+                    // runs CPS-1 sets as-is, so its row explains the
+                    // RetroArch fallback instead of a path box.
+                    let firmware = ehandler == ARUANPSX_HANDLER;
+                    if firmware {
+                        let entry = cfg.emulators.entry(ehandler.to_string()).or_default();
+                        crate::settings_text_box(
+                            &mut cui,
+                            &painter,
+                            ebox,
+                            entry,
+                            Some("PSX BIOS (scph*.bin) — or drop it in Emulators/PSX/AruanPSX/bios"),
+                            font14.clone(),
+                            Some(Color32::from_rgb(0x2B, 0x2B, 0x2B).gamma_multiply(0.4)),
+                            Color32::from_gray(105),
+                            t,
+                            s,
+                        );
+                    } else {
+                        painter.with_clip_rect(ebox).text(
+                            Pos2::new(ebox.min.x, ebox.center().y),
+                            Align2::LEFT_CENTER,
+                            "Runs CPS-1 sets in-process. As the unpinned default, other sets launch through RetroArch.",
+                            font14.clone(),
+                            darkgray.gamma_multiply(t),
+                        );
+                    }
                     // Right-aligned buttons — Set default | Clear |
                     // Browse (the managed row minus Download).
                     let btn_font = FontId::proportional(14.0 * s);
@@ -5668,7 +5975,7 @@ pub fn settings_tab(
                     };
                     let eby = ry + 68.0 * s;
                     let mut bx = inner.max.x - m;
-                    {
+                    if firmware {
                         let w = measure(&painter, "Browse");
                         bx -= w;
                         let (browse, _) = crate::flat_button(
@@ -5696,10 +6003,11 @@ pub fn settings_tab(
                         }
                         bx -= 12.0 * s;
                     }
-                    if cfg
-                        .emulators
-                        .get(ehandler)
-                        .is_some_and(|p| !p.trim().is_empty())
+                    if firmware
+                        && cfg
+                            .emulators
+                            .get(ehandler)
+                            .is_some_and(|p| !p.trim().is_empty())
                     {
                         let w = measure(&painter, "Clear");
                         bx -= w;
@@ -6995,6 +7303,97 @@ mod tests {
         let [w, h] = aes_icon_size();
         assert!(w > 0 && h > 0 && aes_icon_rgba().len() == w * h * 4, "AES icon decodes");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// FBN defaults to the embedded AruanCPSX core when no handler
+    /// is pinned. Unpinned, a launch arms the RetroArch fallback (the
+    /// core only runs CPS-1 sets); pinned, it doesn't — the core's
+    /// error is shown instead. Either way there's no exe to resolve.
+    #[test]
+    fn fbn_defaults_to_embedded_cps_with_retroarch_fallback() {
+        assert!(is_builtin_handler(ARUANCPSX_HANDLER));
+        assert_eq!(fallback_handler(FBN_SECTION), Some(ARUANCPSX_HANDLER));
+        assert_eq!(embedded_handler(FBN_SECTION).map(|e| e.0), Some(ARUANCPSX_HANDLER));
+        // ARCADE stays on RetroArch.
+        assert_eq!(fallback_handler(ARCADE_SECTION), Some(RETROARCH_HANDLER));
+
+        let dir = std::env::temp_dir().join(format!("aes_cps_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let game = dir.join("notcps.zip");
+        std::fs::write(&game, b"not a zip").unwrap();
+        let mut cfg = settings::Emulation::default();
+        let mut emu = EmuView::new();
+        emu.loaded_key = Some(FBN_SECTION.to_string());
+        assert_eq!(emu.active_handler(&cfg).as_deref(), Some(ARUANCPSX_HANDLER));
+        assert_eq!(emu.setup_exe(&cfg), None);
+
+        emu.launch(&cfg, &game);
+        assert_eq!(emu.cps_fallback.as_deref(), Some(game.as_path()));
+        let res = emu.launch_rx.take().expect("worker started").recv().unwrap();
+        assert!(res.is_err(), "a non-CPS file must be refused (→ RetroArch)");
+
+        cfg.default_handlers.insert(FBN_SECTION.into(), ARUANCPSX_HANDLER.into());
+        emu.launch(&cfg, &game);
+        assert_eq!(emu.cps_fallback, None, "pinned: no silent handler switch");
+        let _ = emu.launch_rx.take().unwrap().recv();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The FBN card hosts BOTH the embedded row and the RetroArch row
+    /// with its core selector — its body must grow by the embedded
+    /// row or the bottom-pinned status text lands on the buttons.
+    #[test]
+    fn embedded_row_grows_retroarch_card() {
+        assert_eq!(card_body_h(THREE_DS_SECTION), 228.0);
+        assert_eq!(card_body_h(FBN_SECTION), 228.0 + 104.0);
+        assert_eq!(card_body_h(PSX_SECTION), 300.0);
+        assert_eq!(card_body_h("NOPE"), 74.0);
+    }
+
+    /// A QSound set's first launch shows a progress card over the game
+    /// viewport (the session exists at once; its worker recovers the
+    /// sound key) — the card must fit any viewport, the bar must stay
+    /// on the card, and the session must report its progress.
+    #[test]
+    fn preparing_card_fits_the_viewport() {
+        for (w, h, s) in [(1920.0, 1080.0, 1.0), (320.0, 240.0, 1.0), (600.0, 400.0, 2.0)] {
+            let rect = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(w, h));
+            let (card, track) = preparing_card_rects(rect, s);
+            assert!(rect.contains_rect(card) || card.width() <= 120.0 * s, "{card:?} outside {rect:?}");
+            assert!(card.contains_rect(track), "bar {track:?} off the card {card:?}");
+            assert!((card.center() - rect.center()).length() < 0.5);
+        }
+        let session = cps::Session::dummy(PathBuf::from("wof.zip"));
+        assert_eq!(session.preparing(), None);
+        session.set_preparing(Some(0.4));
+        assert_eq!(Session::Cps(session).cps().and_then(|c| c.preparing()), Some(0.4));
+    }
+
+    /// Embedded cores never auto-crop (their frames have no bars;
+    /// dark scenes made the width pump) — a per-game locked crop still
+    /// applies; captured emulators keep detection.
+    #[test]
+    fn embedded_sessions_skip_pillar_detection() {
+        assert!(!pillar_detection_active(true, true, false));
+        assert!(pillar_detection_active(true, true, true));
+        assert!(pillar_detection_active(true, false, false));
+        assert!(!pillar_detection_active(false, false, false));
+    }
+
+    /// The embedded CPS session behaves like the PSX one for the view:
+    /// in-process, no input tunnel, savestate slots exposed.
+    #[test]
+    fn embedded_cps_session_is_in_process_with_states() {
+        let mut emu = EmuView::new();
+        emu.session = Some(Session::Cps(cps::Session::dummy(PathBuf::from("ffight.zip"))));
+        let s = emu.session.as_ref().unwrap();
+        assert!(s.embedded());
+        assert!(s.external().is_none());
+        let st = s.states().expect("savestate slots");
+        st.set_quick_slot(42);
+        assert_eq!(st.quick_slot(), psx::STATE_SLOTS);
+        emu.toggle_input_tunnel();
+        assert!(!emu.input_tun);
     }
 
     /// Section tiles carry a fan-able stack (the strip spreads it on

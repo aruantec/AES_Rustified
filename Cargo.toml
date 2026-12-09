@@ -66,6 +66,12 @@ gilrs = "0.11"
 # the cranelift dynarec on.
 aruanpsx = { git = "https://github.com/aruantec/AES_PSX", branch = "main" }
 
+# Embedded CPS-1/2/3 arcade core (sibling checkout of
+# github.com/aruantec/AES_CPS-X) — the Emulation view's built-in FBN
+# handler. Local builds use the working checkout via the `paths`
+# override in ~/.cargo/config.toml, like aruanpsx.
+aruancpsx = { git = "https://github.com/aruantec/AES_CPS-X", branch = "main" }
+
 # POSIX kill()/SIGSTOP/SIGCONT for session stop+pause on unix.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

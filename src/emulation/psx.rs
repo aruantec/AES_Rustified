@@ -100,7 +100,7 @@ struct Shared {
     status: xenia::Status,
 }
 
-type AudioQueue = Arc<Mutex<VecDeque<(i16, i16)>>>;
+pub(crate) type AudioQueue = Arc<Mutex<VecDeque<(i16, i16)>>>;
 
 /// A running embedded AruanPSX core. Mirrors the `xenia::Session`
 /// surface the capture view drives; `gpu_state()` always reports no
@@ -635,7 +635,7 @@ fn run(
         emu.bus.sio.set_card_image(0, &img);
     }
     let audio: AudioQueue = Arc::new(Mutex::new(VecDeque::with_capacity(16384)));
-    let _stream = start_audio(audio.clone());
+    let _stream = start_audio(audio.clone(), SRC_RATE);
     status.lock().unwrap_or_else(|p| p.into_inner()).status = xenia::Status::Capturing;
 
     let mut fb = Vec::new();
@@ -813,7 +813,7 @@ fn run(
                 dump_hw_frame(left, &ops, &emu.bus.gpu.vram, emu.gpu_display_crop());
                 dump_cpu_frame(left, &fb[..w * h], w, h, emu.gpu_display_is_24bpp());
             }
-            publish_frame(&frames, &render, &fb[..w * h], w, h, &mut scratch);
+            publish_frame(&frames, &render, &fb[..w * h], w, h, &mut scratch, PSX_DISPLAY_ASPECT);
             kind.store(0, Ordering::Release);
         }
         gpu.arrived.fetch_add(1, Ordering::Relaxed);
@@ -852,7 +852,7 @@ pub fn state_path(game: &Path, slot: u8) -> PathBuf {
 const STATE_MAGIC: &[u8; 8] = b"AESSTATE";
 const STATE_VERSION: u32 = 1;
 
-fn pack_state(png: &[u8], core: &[u8]) -> Vec<u8> {
+pub(crate) fn pack_state(png: &[u8], core: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(16 + png.len() + core.len());
     out.extend_from_slice(STATE_MAGIC);
     out.extend_from_slice(&STATE_VERSION.to_le_bytes());
@@ -864,7 +864,7 @@ fn pack_state(png: &[u8], core: &[u8]) -> Vec<u8> {
 
 /// Split a state file into `(screenshot PNG, core state)`. Legacy raw
 /// states (and a truncated header) pass through whole with no PNG.
-fn unpack_state(bytes: &[u8]) -> (Option<&[u8]>, &[u8]) {
+pub(crate) fn unpack_state(bytes: &[u8]) -> (Option<&[u8]>, &[u8]) {
     if bytes.len() < 16 || &bytes[..8] != STATE_MAGIC {
         return (None, bytes);
     }
@@ -887,7 +887,7 @@ pub fn state_screenshot(game: &Path, slot: u8) -> Option<image::RgbaImage> {
 }
 
 /// The core's 0x00RRGGBB frame as an RGB PNG.
-fn encode_png(fb: &[u32], w: usize, h: usize) -> Option<Vec<u8>> {
+pub(crate) fn encode_png(fb: &[u32], w: usize, h: usize) -> Option<Vec<u8>> {
     if w == 0 || h == 0 || fb.len() < w * h {
         return None;
     }
@@ -908,7 +908,7 @@ fn encode_png(fb: &[u32], w: usize, h: usize) -> Option<Vec<u8>> {
 }
 
 /// Write via a temp file + rename so a crash never leaves half a state.
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
@@ -1008,13 +1008,14 @@ fn dump_cpu_frame(idx: u32, fb: &[u32], w: usize, h: usize, is_24bpp: bool) {
 /// WGC BGRA→RGBA swizzle (identical math, same fast path). The frame
 /// is published whole at a fixed 4:3 — the PSX's display aspect; the
 /// context-menu aspect options stay the manual override.
-fn publish_frame(
+pub(crate) fn publish_frame(
     frames: &Arc<Mutex<wgc::FrameSlot>>,
     render: &Arc<wgc::RenderShared>,
     fb: &[u32],
     w: usize,
     h: usize,
     scratch: &mut Vec<u8>,
+    aspect: f32,
 ) {
     let bright = f32::from_bits(render.brightness.load(Ordering::Relaxed));
     let sat = f32::from_bits(render.saturation.load(Ordering::Relaxed));
@@ -1045,7 +1046,7 @@ fn publish_frame(
     let mut slot = frames.lock().unwrap_or_else(|p| p.into_inner());
     slot.w = w;
     slot.h = h;
-    slot.aspect = PSX_DISPLAY_ASPECT;
+    slot.aspect = aspect;
     std::mem::swap(scratch, &mut slot.rgba);
     slot.seq += 1;
 }
@@ -1054,9 +1055,9 @@ fn publish_frame(
 static AUDIO_UNDERRUNS: AtomicU64 = AtomicU64::new(0);
 
 /// Open the default output device; the callback linearly resamples
-/// the 44.1 kHz stereo queue to the device rate (same shape as the
+/// the `src_rate` stereo queue to the device rate (same shape as the
 /// crate's own frontends). `None` runs the session silent.
-fn start_audio(queue: AudioQueue) -> Option<cpal::Stream> {
+pub(crate) fn start_audio(queue: AudioQueue, src_rate: f64) -> Option<cpal::Stream> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     let dev = cpal::default_host().default_output_device()?;
     let cfg = dev.default_output_config().ok()?;
@@ -1066,7 +1067,7 @@ fn start_audio(queue: AudioQueue) -> Option<cpal::Stream> {
     if channels == 0 {
         return None;
     }
-    let step = SRC_RATE / rate as f64;
+    let step = src_rate / rate as f64;
     let mut pos = 0.0f64;
     let mut cur = (0i16, 0i16);
     let mut next = (0i16, 0i16);
@@ -1143,7 +1144,7 @@ mod tests {
         let render = Arc::new(wgc::RenderShared::default());
         let fb = vec![0x00FF_0000u32, 0x0000_FF00, 0x0000_00FF, 0x00AB_CDEF];
         let mut scratch = Vec::new();
-        publish_frame(&frames, &render, &fb, 2, 2, &mut scratch);
+        publish_frame(&frames, &render, &fb, 2, 2, &mut scratch, PSX_DISPLAY_ASPECT);
         let slot = frames.lock().unwrap_or_else(|p| p.into_inner());
         assert_eq!((slot.w, slot.h, slot.seq), (2, 2, 1));
         // The 4:3 display hint rides every frame — PSX modes have
@@ -1167,7 +1168,7 @@ mod tests {
         render.tint.store(0x80_80_80, Ordering::Relaxed);
         let fb = vec![0x00FF_FFFFu32];
         let mut scratch = Vec::new();
-        publish_frame(&frames, &render, &fb, 1, 1, &mut scratch);
+        publish_frame(&frames, &render, &fb, 1, 1, &mut scratch, PSX_DISPLAY_ASPECT);
         let slot = frames.lock().unwrap_or_else(|p| p.into_inner());
         let px: &[u32] = bytemuck::cast_slice(&slot.rgba);
         assert_eq!(px[0], 0xFF80_8080);
@@ -1183,7 +1184,7 @@ mod tests {
         let frames = Arc::new(Mutex::new(wgc::FrameSlot::default()));
         let render = Arc::new(wgc::RenderShared::default());
         let mut scratch = Vec::new();
-        publish_frame(&frames, &render, &fb, w, h, &mut scratch);
+        publish_frame(&frames, &render, &fb, w, h, &mut scratch, PSX_DISPLAY_ASPECT);
         let slot = frames.lock().unwrap_or_else(|p| p.into_inner());
         assert_eq!((slot.w, slot.h), (w, h));
         assert_eq!(slot.rgba.len(), w * h * 4);

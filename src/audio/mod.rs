@@ -14,5 +14,5 @@ pub(crate) mod stream_cache;
 pub mod waveform;
 
 pub use dsp::{Equalizer, EQ_BANDS, EQ_MAX_DB, EQ_MIN_DB};
-pub use player::{AudioPlayer, PlayerState};
+pub use player::{probe_stream, AudioPlayer, PlayerState};
 pub use spectrum::{Spectrum, SPECTRUM_BARS};

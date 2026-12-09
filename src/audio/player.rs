@@ -1254,6 +1254,30 @@ fn http_agent() -> &'static ureq::Agent {
     })
 }
 
+/// Whether a resolved media url still serves — a 1-byte GET. Cached
+/// googlevideo links are IP-bound and can be revoked before their
+/// `expire=`; probing costs one round trip instead of the open-time
+/// `head_len` retry ladder (~9 s) and a skipped track. Also warms a
+/// fresh link's edge, which can 403 its first request. `attempts`
+/// tolerates that transient 403.
+pub fn probe_stream(url: &str, attempts: u32) -> bool {
+    for attempt in 0..attempts.max(1) {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(300 << attempt.min(3)));
+        }
+        let ok = http_agent()
+            .get(url)
+            .header("Range", "bytes=0-0")
+            .header("User-Agent", HTTP_UA)
+            .call()
+            .is_ok();
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
 struct HttpSource {
     url: String,
     /// Absolute offset the consumer reads next.
