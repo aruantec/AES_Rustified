@@ -1913,57 +1913,12 @@ pub(crate) fn ps_disc_serial(path: &Path) -> Option<String> {
     }
 }
 
-/// PBP's embedded PARAM.SFO carries TITLE_ID (GetTitleIdFromPbp).
+/// PBP's embedded PARAM.SFO serial. PS1 EBOOTs (and PSP packages)
+/// store it as DISC_ID ("SLUS00067") — matching only TITLE_ID left
+/// every .pbp unresolved. Reads through the bounded PSP SFO reader
+/// (the old parser read the whole multi-hundred-MB image to EOF).
 fn ps_pbp_serial(path: &Path) -> Option<String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(path).ok()?;
-    let mut hdr = [0u8; 0x28];
-    f.read_exact(&mut hdr).ok()?;
-    // Real PBP magic is 00 50 42 50 ("\0PBP") — the earlier "PBP\0"
-    // check could never match an actual file.
-    if &hdr[0..4] != b"\0PBP" {
-        return None;
-    }
-    let sfo_off = u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as u64;
-    f.seek(SeekFrom::Start(sfo_off)).ok()?;
-    // The SFO data table bound is unknown — read to EOF (PBPs are
-    // small relative to what follows anyway) and let the parser walk.
-    let mut bytes = Vec::new();
-    f.read_to_end(&mut bytes).ok()?;
-    if bytes.len() < 20 || bytes[0..4] != [0x00, 0x50, 0x53, 0x46] {
-        return None;
-    }
-    let u32le = |o: usize| -> Option<usize> {
-        bytes
-            .get(o..o + 4)
-            .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
-    };
-    let key_table = u32le(8)?;
-    let data_table = u32le(12)?;
-    let count = u32le(16)?.min(4096);
-    for i in 0..count {
-        let e = 20 + i * 16;
-        let Some(entry) = bytes.get(e..e + 16) else {
-            break;
-        };
-        let key_off = u16::from_le_bytes(entry[0..2].try_into().unwrap()) as usize;
-        let data_len = u32::from_le_bytes(entry[4..8].try_into().unwrap()) as usize;
-        let data_off = u32::from_le_bytes(entry[12..16].try_into().unwrap()) as usize;
-        let key: String = bytes
-            .get(key_table + key_off..)
-            .unwrap_or(&[])
-            .iter()
-            .take_while(|&&b| b != 0)
-            .map(|&b| b as char)
-            .collect();
-        if key.eq_ignore_ascii_case("TITLE_ID") && data_len > 0 {
-            let raw = bytes.get(data_table + data_off..data_table + data_off + data_len)?;
-            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-            let v = String::from_utf8_lossy(&raw[..end]).trim().to_string();
-            return (!v.is_empty()).then_some(v);
-        }
-    }
-    None
+    psp_sfo_read(path)?.0
 }
 
 /// MODE1/2048 PVD → root dir → SYSTEM.CNF `BOOT=` serial, then
@@ -2158,10 +2113,19 @@ fn ps_serial_from_name(path: &Path) -> Option<String> {
     ps_prefix_serial(&stem)
 }
 
-/// psx.json serial → title (Lacrima's ResolvePsTitle on PSX).
+/// psx.json serial → title (Lacrima's ResolvePsTitle on PSX). A .pbp
+/// whose serial is not in the DB falls back to its SFO TITLE — the
+/// file is always EBOOT.PBP, so the stem fallback says nothing.
 fn psx_title(path: &Path) -> Option<String> {
-    let id = ps_disc_serial(path)?;
-    ps_db("psx.json").get(&ps_serial_key(&id)).cloned()
+    let db = ps_disc_serial(path).and_then(|id| ps_db("psx.json").get(&ps_serial_key(&id)).cloned());
+    db.or_else(|| {
+        let ext = path.extension()?.to_str()?;
+        if !ext.eq_ignore_ascii_case("pbp") {
+            return None;
+        }
+        let t = clean_ascii_text(sanitize_psp_title(&psp_sfo_read(path)?.1?).trim());
+        valid_rom_title(&t).then_some(t)
+    })
 }
 
 /// ps2.json serial → title — same ISO layout + serial family.
@@ -5295,6 +5259,48 @@ mod tests {
         let (id, title) = psp_sfo_fields(&pbp[0x40..]);
         assert!(id.is_none());
         assert_eq!(title.as_deref(), Some("HELLO"));
+    }
+
+    /// A PS1 EBOOT.PBP names its serial DISC_ID (PSP packages say
+    /// TITLE_ID): the serial resolves the psx.json title, an unknown
+    /// serial falls back to the SFO TITLE — never the "EBOOT" stem.
+    #[test]
+    fn psx_pbp_resolves_disc_id_then_sfo_title() {
+        fn pbp(disc_id: &[u8], title: &[u8]) -> Vec<u8> {
+            let mut sfo = vec![0u8; 0x80];
+            sfo[0..4].copy_from_slice(&[0x00, 0x50, 0x53, 0x46]);
+            sfo[8..12].copy_from_slice(&0x34u32.to_le_bytes());
+            sfo[12..16].copy_from_slice(&0x44u32.to_le_bytes());
+            sfo[16..20].copy_from_slice(&2u32.to_le_bytes());
+            sfo[0x16..0x18].copy_from_slice(&0x0204u16.to_le_bytes());
+            sfo[0x18..0x1C].copy_from_slice(&16u32.to_le_bytes());
+            sfo[0x24..0x26].copy_from_slice(&8u16.to_le_bytes());
+            sfo[0x26..0x28].copy_from_slice(&0x0204u16.to_le_bytes());
+            sfo[0x28..0x2C].copy_from_slice(&32u32.to_le_bytes());
+            sfo[0x30..0x34].copy_from_slice(&16u32.to_le_bytes());
+            sfo[0x34..0x3C].copy_from_slice(b"DISC_ID\0");
+            sfo[0x3C..0x42].copy_from_slice(b"TITLE\0");
+            sfo[0x44..0x44 + disc_id.len()].copy_from_slice(disc_id);
+            sfo[0x54..0x54 + title.len()].copy_from_slice(title);
+            let mut f = vec![0u8; 0x28];
+            f[0..4].copy_from_slice(b"\0PBP");
+            f[8..12].copy_from_slice(&0x28u32.to_le_bytes());
+            f.extend_from_slice(&sfo);
+            f.resize(0x2000, 0);
+            f
+        }
+        let dir = std::env::temp_dir().join(format!("aes_test_pbp_{}", std::process::id()));
+        for (sub, id, title, want) in [
+            ("a", &b"SLUS00067"[..], &b"Castlevania SFO"[..], "Castlevania: Symphony of the Night"),
+            ("b", b"SLUS99999", b"Homebrew Game", "Homebrew Game"),
+        ] {
+            let d = dir.join(sub);
+            std::fs::create_dir_all(&d).unwrap();
+            let p = d.join("EBOOT.PBP");
+            std::fs::write(&p, pbp(id, title)).unwrap();
+            assert_eq!(psx_title(&p).as_deref(), Some(want), "{sub}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// SYSTEM.CNF parsing — PSX `BOOT = cdrom:\...` and PS2
