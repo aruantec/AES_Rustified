@@ -148,6 +148,7 @@ name = "aes_rustified"
 version = "0.1.1"
 dependencies = [
  "aruancpsx",
+ "aruannex",
  "aruanpsx",
  "bytemuck",
  "calloop 0.14.5",
@@ -379,6 +380,29 @@ dependencies = [
  "crc32fast",
  "zip",
 ]
+
+[[package]]
+name = "aruannex"
+version = "0.1.0"
+source = "git+https://github.com/aruantec/AES_NEX?branch=main#2c15714b7116ccec876233713508cc19f68b5cbb"
+dependencies = [
+ "aruannex-6502",
+ "aruannex-snap",
+ "zip",
+]
+
+[[package]]
+name = "aruannex-6502"
+version = "0.1.0"
+source = "git+https://github.com/aruantec/AES_NEX?branch=main#2c15714b7116ccec876233713508cc19f68b5cbb"
+dependencies = [
+ "aruannex-snap",
+]
+
+[[package]]
+name = "aruannex-snap"
+version = "0.1.0"
+source = "git+https://github.com/aruantec/AES_NEX?branch=main#2c15714b7116ccec876233713508cc19f68b5cbb"
 
 [[package]]
 name = "aruanpsx"

@@ -12,6 +12,7 @@ pub mod emu_meta;
 pub mod libretro;
 pub mod pillarbox;
 pub mod cps;
+pub mod nes;
 pub mod psx;
 pub mod psx_gpu;
 pub mod rom_editor;
@@ -98,6 +99,10 @@ const FBN_SECTION: &str = "FBN";
 /// The embedded in-process CPS-1 core — no exe, no firmware. Sets it
 /// can't assemble fall back to RetroArch unless it was pinned.
 const ARUANCPSX_HANDLER: &str = "aruancpsx";
+/// The embedded in-process NES core — no exe, no firmware. Images it
+/// can't run (unsupported boards, FDS) fall back to RetroArch unless
+/// it was pinned.
+const ARUANNEX_HANDLER: &str = "aruannex";
 const ARCADE_SECTION: &str = "ARCADE";
 const RETROARCH_HANDLER: &str = "retroarch";
 
@@ -315,13 +320,13 @@ fn fallback_handler(key: &str) -> Option<&'static str> {
         PS4_SECTION => SHADPS4_HANDLER,
         PSX_SECTION => ARUANPSX_HANDLER,
         FBN_SECTION => ARUANCPSX_HANDLER,
+        NES_SECTION => ARUANNEX_HANDLER,
         PS2_SECTION => PCSX2_HANDLER,
         GCN_SECTION | WII_SECTION => DOLPHIN_HANDLER,
         WIIU_SECTION => CEMU_HANDLER,
         SWITCH_SECTION => EDEN_HANDLER,
         THREE_DS_SECTION
         | N64_SECTION
-        | NES_SECTION
         | GENESIS_SECTION
         | SNES_SECTION
         | GBA_SECTION
@@ -361,7 +366,7 @@ fn aes_icon_rgba() -> Vec<u8> {
 /// app, no executable) — its section shows the AES icon on the setup
 /// tile, which is display-only: there is nothing to launch.
 fn is_builtin_handler(handler: &str) -> bool {
-    handler == ARUANPSX_HANDLER || handler == ARUANCPSX_HANDLER
+    handler == ARUANPSX_HANDLER || handler == ARUANCPSX_HANDLER || handler == ARUANNEX_HANDLER
 }
 
 /// The embedded (in-process) handler a section card offers above
@@ -371,6 +376,7 @@ fn embedded_handler(key: &str) -> Option<(&'static str, &'static str)> {
     match key {
         PSX_SECTION => Some((ARUANPSX_HANDLER, "AruanPSX")),
         FBN_SECTION => Some((ARUANCPSX_HANDLER, "AruanCPSX")),
+        NES_SECTION => Some((ARUANNEX_HANDLER, "AruanNEX")),
         _ => None,
     }
 }
@@ -426,6 +432,7 @@ macro_rules! state_slots {
 }
 state_slots!(psx::Session);
 state_slots!(cps::Session);
+state_slots!(nes::Session);
 
 /// A running session — an external emulator process captured via
 /// WGC (Windows) or the nested compositor, or the embedded AruanPSX
@@ -435,6 +442,7 @@ pub enum Session {
     External(xenia::Session),
     Psx(psx::Session),
     Cps(cps::Session),
+    Nes(nes::Session),
 }
 
 impl Session {
@@ -443,6 +451,7 @@ impl Session {
             Self::External(s) => &s.game,
             Self::Psx(s) => &s.game,
             Self::Cps(s) => &s.game,
+            Self::Nes(s) => &s.game,
         }
     }
 
@@ -451,6 +460,7 @@ impl Session {
             Self::External(s) => s.status(),
             Self::Psx(s) => s.status(),
             Self::Cps(s) => s.status(),
+            Self::Nes(s) => s.status(),
         }
     }
 
@@ -459,6 +469,7 @@ impl Session {
             Self::External(s) => s.frames(),
             Self::Psx(s) => s.frames(),
             Self::Cps(s) => s.frames(),
+            Self::Nes(s) => s.frames(),
         }
     }
 
@@ -467,6 +478,7 @@ impl Session {
             Self::External(s) => s.gpu_state(),
             Self::Psx(s) => s.gpu_state(),
             Self::Cps(s) => s.gpu_state(),
+            Self::Nes(s) => s.gpu_state(),
         }
     }
 
@@ -475,6 +487,7 @@ impl Session {
             Self::External(s) => s.render(),
             Self::Psx(s) => s.render(),
             Self::Cps(s) => s.render(),
+            Self::Nes(s) => s.render(),
         }
     }
 
@@ -483,6 +496,7 @@ impl Session {
             Self::External(s) => s.stop(),
             Self::Psx(s) => s.stop(),
             Self::Cps(s) => s.stop(),
+            Self::Nes(s) => s.stop(),
         }
     }
 
@@ -491,6 +505,7 @@ impl Session {
             Self::External(s) => s.set_paused(on),
             Self::Psx(s) => s.set_paused(on),
             Self::Cps(s) => s.set_paused(on),
+            Self::Nes(s) => s.set_paused(on),
         }
     }
 
@@ -499,6 +514,7 @@ impl Session {
             Self::External(s) => s.is_paused(),
             Self::Psx(s) => s.is_paused(),
             Self::Cps(s) => s.is_paused(),
+            Self::Nes(s) => s.is_paused(),
         }
     }
 
@@ -508,7 +524,7 @@ impl Session {
     pub fn embedded(&self) -> bool {
         match self {
             Self::External(s) => s.embedded(),
-            Self::Psx(_) | Self::Cps(_) => true,
+            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) => true,
         }
     }
 
@@ -517,6 +533,7 @@ impl Session {
             Self::External(s) => s.finished(),
             Self::Psx(s) => s.finished(),
             Self::Cps(s) => s.finished(),
+            Self::Nes(s) => s.finished(),
         }
     }
 
@@ -525,7 +542,7 @@ impl Session {
     pub fn external(&self) -> Option<&xenia::Session> {
         match self {
             Self::External(s) => Some(s),
-            Self::Psx(_) | Self::Cps(_) => None,
+            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) => None,
         }
     }
 
@@ -535,6 +552,7 @@ impl Session {
         match self {
             Self::Psx(s) => Some(s),
             Self::Cps(s) => Some(s),
+            Self::Nes(s) => Some(s),
             Self::External(_) => None,
         }
     }
@@ -561,7 +579,7 @@ impl Session {
     pub fn send_activation(&self) -> usize {
         match self {
             Self::External(s) => s.send_activation(),
-            Self::Psx(_) | Self::Cps(_) => 0,
+            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) => 0,
         }
     }
 }
@@ -1077,10 +1095,11 @@ pub struct EmuView {
     /// closes the running emulator; it fires once the old session is
     /// fully gone (TryLaunchPendingEmulatorRequest).
     pending_launch: Option<PathBuf>,
-    /// An in-flight AruanCPSX launch that came from the FBN section's
+    /// An in-flight embedded-core launch (AruanCPSX / AruanNEX) that came
+    /// from the section's
     /// implicit default — if the core refuses the set, the same game
     /// relaunches through RetroArch instead of showing the error.
-    cps_fallback: Option<PathBuf>,
+    embedded_fallback: Option<PathBuf>,
     /// Input tunnel — pointer/keys over the capture forward to the
     /// hidden emulator window via PostMessage so its own UI (Xenia's
     /// sign-in prompts etc.) is reachable. Session-only; Esc or the
@@ -1235,7 +1254,7 @@ impl EmuView {
             reboot: false,
             close_req: false,
             pending_launch: None,
-            cps_fallback: None,
+            embedded_fallback: None,
             input_tun: false,
             tun_map: None,
             client_uv: None,
@@ -1375,7 +1394,7 @@ impl EmuView {
     /// has no window to tunnel into (its pad reads egui key state
     /// directly), so the flag only ever clears there.
     pub fn toggle_input_tunnel(&mut self) {
-        if matches!(self.session, Some(Session::Psx(_) | Session::Cps(_))) {
+        if matches!(self.session, Some(Session::Psx(_) | Session::Cps(_) | Session::Nes(_))) {
             self.input_tun = false;
             return;
         }
@@ -1669,7 +1688,7 @@ impl EmuView {
                     EDEN_HANDLER => emu_dl::eden_exe(),
                     RETROARCH_HANDLER => emu_dl::retroarch_exe(),
                     // Built-in cores — there's no executable at all.
-                    ARUANPSX_HANDLER | ARUANCPSX_HANDLER => None,
+                    ARUANPSX_HANDLER | ARUANCPSX_HANDLER | ARUANNEX_HANDLER => None,
                     _ => None,
                 }
             };
@@ -1689,28 +1708,31 @@ impl EmuView {
     /// fallback relaunches through here.
     fn launch_with(&mut self, cfg: &settings::Emulation, game: &Path, handler: Option<String>) {
         self.notice = None;
-        self.cps_fallback = None;
+        self.embedded_fallback = None;
         xenia::session_log(&format!(
             "launch request game={} handler={handler:?}",
             game.display()
         ));
-        // Embedded AruanCPSX — no exe, no firmware. Unpinned (the FBN
-        // fallback default), a set it can't run goes to RetroArch.
-        if handler.as_deref() == Some(ARUANCPSX_HANDLER) {
+        // Embedded AruanCPSX / AruanNEX — no exe, no firmware. Unpinned
+        // (the section's fallback default), a game the core can't run
+        // goes to RetroArch.
+        if matches!(handler.as_deref(), Some(ARUANCPSX_HANDLER | ARUANNEX_HANDLER)) {
+            let nes = handler.as_deref() == Some(ARUANNEX_HANDLER);
             let pinned = self
                 .loaded_key
                 .as_deref()
                 .is_some_and(|k| cfg.default_handlers.contains_key(k));
             if !pinned {
-                self.cps_fallback = Some(game.to_path_buf());
+                self.embedded_fallback = Some(game.to_path_buf());
             }
             let (tx, rx) = mpsc::channel();
             let g = game.to_path_buf();
             std::thread::spawn(move || {
-                let _ = tx.send(cps::Session::start(&g).map(Session::Cps));
+                let s = if nes { nes::Session::start(&g).map(Session::Nes) } else { cps::Session::start(&g).map(Session::Cps) };
+                let _ = tx.send(s);
             });
             self.launch_rx = Some(rx);
-            self.notice = Some("Preparing AruanCPSX…".into());
+            self.notice = Some(if nes { "Preparing AruanNEX…" } else { "Preparing AruanCPSX…" }.into());
             return;
         }
         // Embedded AruanPSX — the core runs in-process: no exe to
@@ -2008,7 +2030,7 @@ pub fn view(
     if let Some(rx) = &emu.launch_rx {
         match rx.try_recv() {
             Ok(Ok(s)) => {
-                emu.cps_fallback = None;
+                emu.embedded_fallback = None;
                 // ReloadArcadeLockedPillarboxCropFromMetadata — the
                 // per-ROM locked crop wins over auto-detection.
                 emu.fx.pillar_lock = crate::emulation::emu_meta::locked_crop(s.game());
@@ -2042,9 +2064,9 @@ pub fn view(
             Ok(Err(e)) => {
                 xenia::session_log(&format!("launch failed: {e}"));
                 emu.launch_rx = None;
-                if let Some(game) = emu.cps_fallback.take() {
-                    // Unpinned FBN default: AruanCPSX only covers
-                    // CPS-1 — everything else is RetroArch's.
+                if let Some(game) = emu.embedded_fallback.take() {
+                    // Unpinned FBN / NES default: what the embedded core
+                    // can't run is RetroArch's.
                     emu.launch_with(cfg, &game, Some(RETROARCH_HANDLER.to_string()));
                 } else {
                     emu.notice = Some(e);
@@ -2348,6 +2370,14 @@ pub fn view(
         cps_pad_input(
             ui,
             cs,
+            interactive && cap_a > 0.5,
+            &mut emu.tun_sent,
+            &mut emu.pad_note,
+        );
+    } else if let Some(Session::Nes(ns)) = emu.session.as_mut() {
+        nes_pad_input(
+            ui,
+            ns,
             interactive && cap_a > 0.5,
             &mut emu.tun_sent,
             &mut emu.pad_note,
@@ -3844,6 +3874,44 @@ fn cps_pad_input(
         i.consume_key(egui::Modifiers::NONE, egui::Key::Num5);
         i.consume_key(egui::Modifiers::NONE, egui::Key::Num1);
     });
+}
+
+/// The embedded NES's pad: the shared keyboard/gamepad map (Z / X = B /
+/// A, Enter / Backspace = Start / Select), F9 for a debug dump and
+/// Ctrl+R for the console's reset button.
+fn nes_pad_input(
+    ui: &egui::Ui,
+    session: &mut nes::Session,
+    active: bool,
+    sent: &mut u32,
+    note: &mut Option<(String, std::time::Instant)>,
+) {
+    if let Some(n) = session.gamepad.pump() {
+        *note = Some((n, std::time::Instant::now()));
+    }
+    let pad_bits = session.gamepad.bits();
+    if !active {
+        session.set_pad_bits(0);
+        session.set_turbo(false);
+        return;
+    }
+    let (bits, turbo) = pad_keys(ui);
+    // F9: debug dump of the current frame (state + views + report) to
+    // %TEMP%/aes_nes_dumps — the path follows as a note.
+    if ui.input(|i| i.key_pressed(egui::Key::F9)) {
+        session.request_dump();
+        *note = Some(("Saving debug dump…".to_string(), std::time::Instant::now()));
+    }
+    if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::R)) {
+        session.request_reset();
+        *note = Some(("Reset".to_string(), std::time::Instant::now()));
+    }
+    state_keys(ui, &*session, note);
+    let bits = bits | pad_bits;
+    *sent += bits.count_ones();
+    session.set_pad_bits(bits);
+    session.set_turbo(turbo);
+    consume_pad_keys(ui);
 }
 
 /// The input tunnel — the emulator window is parked invisible and
@@ -5937,8 +6005,8 @@ pub fn settings_tab(
                         Pos2::new(inner.min.x + m, ry + 32.0 * s),
                         Vec2::new(inner.width() - m * 2.0, 26.0 * s),
                     );
-                    // Only AruanPSX needs a firmware file; AruanCPSX
-                    // runs CPS-1 sets as-is, so its row explains the
+                    // Only AruanPSX needs a firmware file; AruanCPSX and
+                    // AruanNEX run games as-is, so their rows explain the
                     // RetroArch fallback instead of a path box.
                     let firmware = ehandler == ARUANPSX_HANDLER;
                     if firmware {
@@ -5959,7 +6027,11 @@ pub fn settings_tab(
                         painter.with_clip_rect(ebox).text(
                             Pos2::new(ebox.min.x, ebox.center().y),
                             Align2::LEFT_CENTER,
-                            "Runs CPS-1 sets in-process. As the unpinned default, other sets launch through RetroArch.",
+                            if ehandler == ARUANNEX_HANDLER {
+                                "Runs NES games in-process. As the unpinned default, games it can't run launch through RetroArch."
+                            } else {
+                                "Runs CPS-1/2/3 sets in-process. As the unpinned default, other sets launch through RetroArch."
+                            },
                             font14.clone(),
                             darkgray.gamma_multiply(t),
                         );
@@ -7328,15 +7400,64 @@ mod tests {
         assert_eq!(emu.setup_exe(&cfg), None);
 
         emu.launch(&cfg, &game);
-        assert_eq!(emu.cps_fallback.as_deref(), Some(game.as_path()));
+        assert_eq!(emu.embedded_fallback.as_deref(), Some(game.as_path()));
         let res = emu.launch_rx.take().expect("worker started").recv().unwrap();
         assert!(res.is_err(), "a non-CPS file must be refused (→ RetroArch)");
 
         cfg.default_handlers.insert(FBN_SECTION.into(), ARUANCPSX_HANDLER.into());
         emu.launch(&cfg, &game);
-        assert_eq!(emu.cps_fallback, None, "pinned: no silent handler switch");
+        assert_eq!(emu.embedded_fallback, None, "pinned: no silent handler switch");
         let _ = emu.launch_rx.take().unwrap().recv();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// NES defaults to the embedded AruanNEX core when no handler is
+    /// pinned. Unpinned, a launch arms the RetroArch fallback (boards the
+    /// core doesn't have, FDS images); pinned, the core's error shows.
+    #[test]
+    fn nes_defaults_to_embedded_nex_with_retroarch_fallback() {
+        assert!(is_builtin_handler(ARUANNEX_HANDLER));
+        assert_eq!(fallback_handler(NES_SECTION), Some(ARUANNEX_HANDLER));
+        assert_eq!(embedded_handler(NES_SECTION).map(|e| e.0), Some(ARUANNEX_HANDLER));
+        // The NES card hosts the embedded row above the RetroArch row.
+        assert_eq!(card_body_h(NES_SECTION), 228.0 + 104.0);
+
+        let dir = std::env::temp_dir().join(format!("aes_nes_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let game = dir.join("notnes.nes");
+        std::fs::write(&game, b"not an image").unwrap();
+        let mut cfg = settings::Emulation::default();
+        let mut emu = EmuView::new();
+        emu.loaded_key = Some(NES_SECTION.to_string());
+        assert_eq!(emu.active_handler(&cfg).as_deref(), Some(ARUANNEX_HANDLER));
+        assert_eq!(emu.setup_exe(&cfg), None);
+
+        emu.launch(&cfg, &game);
+        assert_eq!(emu.embedded_fallback.as_deref(), Some(game.as_path()));
+        let res = emu.launch_rx.take().expect("worker started").recv().unwrap();
+        assert!(res.is_err(), "a non-NES file must be refused (→ RetroArch)");
+
+        cfg.default_handlers.insert(NES_SECTION.into(), ARUANNEX_HANDLER.into());
+        emu.launch(&cfg, &game);
+        assert_eq!(emu.embedded_fallback, None, "pinned: no silent handler switch");
+        let _ = emu.launch_rx.take().unwrap().recv();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The embedded NES session behaves like the other embedded cores for
+    /// the view: in-process, no input tunnel, savestate slots exposed.
+    #[test]
+    fn embedded_nes_session_is_in_process_with_states() {
+        let mut emu = EmuView::new();
+        emu.session = Some(Session::Nes(nes::Session::dummy(PathBuf::from("smb.nes"))));
+        let s = emu.session.as_ref().unwrap();
+        assert!(s.embedded());
+        assert!(s.external().is_none());
+        let st = s.states().expect("savestate slots");
+        st.set_quick_slot(3);
+        assert_eq!(st.quick_slot(), 3);
+        emu.toggle_input_tunnel();
+        assert!(!emu.input_tun);
     }
 
     /// The FBN card hosts BOTH the embedded row and the RetroArch row

@@ -681,6 +681,13 @@ fn run(
                             hw_resync = 2;
                             audio.lock().unwrap_or_else(|p| p.into_inner()).clear();
                             emulated = (t0.elapsed().as_secs_f64() * emu.refresh_rate()) as u64;
+                            // Show the restored picture at once (even while
+                            // paused) through the CPU path, as FMV frames
+                            // do; the next frame resumes the hw path.
+                            let (w, h) = emu.framebuffer(&mut fb);
+                            publish_frame(&frames, &render, &fb[..w * h], w, h, &mut scratch, PSX_DISPLAY_ASPECT);
+                            kind.store(0, Ordering::Release);
+                            gpu.arrived.fetch_add(1, Ordering::Relaxed);
                             format!("State loaded from slot {n}")
                         }
                     },
