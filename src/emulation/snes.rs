@@ -277,29 +277,6 @@ impl Session {
         matches!(self.status(), xenia::Status::Exited | xenia::Status::Failed(_))
             || self.worker.as_ref().is_some_and(|w| w.is_finished())
     }
-
-    /// A session shell with no worker, for view-state tests.
-    #[cfg(test)]
-    pub(crate) fn dummy(game: PathBuf) -> Self {
-        Self {
-            game,
-            status: Arc::new(Mutex::new(Shared { status: xenia::Status::Capturing })),
-            frames: Arc::new(Mutex::new(wgc::FrameSlot::default())),
-            gpu: Arc::new(wgc::GpuState::default()),
-            render: Arc::new(wgc::RenderShared::default()),
-            stop: Arc::new(AtomicBool::new(false)),
-            paused: Arc::new(AtomicBool::new(false)),
-            pad: Arc::new(AtomicU32::new(0)),
-            turbo: Arc::new(AtomicBool::new(false)),
-            state_req: Arc::new(Mutex::new(None)),
-            state_msg: Arc::new(Mutex::new(None)),
-            dump_req: Arc::new(AtomicBool::new(false)),
-            reset_req: Arc::new(AtomicBool::new(false)),
-            quick_slot: AtomicU8::new(1),
-            gamepad: psx::Gamepad::new(),
-            worker: None,
-        }
-    }
 }
 
 impl Drop for Session {

@@ -271,6 +271,21 @@ struct ItemCommit {
     progress: f32,
 }
 
+/// What a click on a card did (`Carousel::click_outcome`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Click {
+    /// Opened a collapsed multi-disc set.
+    Expanded,
+    /// Selected / navigated only.
+    Select,
+    /// Launch / play the card.
+    Play,
+}
+
+/// A double-click finishing within this time of the click that expanded
+/// a set is that same gesture (egui's double-click delay is shorter).
+const EXPAND_CLICK_WINDOW: f64 = 0.5;
+
 pub struct Carousel {
     items: Vec<Item>,
     /// Multi-disc group (ROM lists) expanded in place — every other
@@ -280,6 +295,9 @@ pub struct Carousel {
     /// Group expand/collapse requested this frame (the group key) —
     /// `paint_grid` starts `group_anim` from the last painted layout.
     group_anim_pending: Option<String>,
+    /// The group a click just expanded and when (input time): the second
+    /// click of that same double-click must not play its first disc.
+    expanded_by_click: Option<(String, f64)>,
     /// Running expand/collapse layout animation (grid modes).
     group_anim: Option<GroupAnim>,
     /// Card rects painted last frame, content space (scroll removed) —
@@ -413,6 +431,7 @@ impl Carousel {
         Self {
             expanded_group: None,
             group_anim_pending: None,
+            expanded_by_click: None,
             group_anim: None,
             last_rects: HashMap::new(),
             items: Vec::new(),
@@ -1549,6 +1568,30 @@ impl Carousel {
         let (k, title, _) = self.disc_info(idx)?;
         let members = groups.get(&k)?;
         (self.expanded_group.as_deref() != Some(k.as_str())).then(|| (k, title, members.clone()))
+    }
+
+    /// What a click on item `idx` does (`double`: egui reports a
+    /// double-click; `now`: input time). A collapsed multi-disc card opens
+    /// in place — the player then picks a disc instead of launching disc
+    /// 1. A double-click on a collapsed card is two clicks: the first one
+    /// expands it, and the second must not play the disc that now sits
+    /// under the pointer (it did: double-clicking a closed set started
+    /// its first disc).
+    fn click_outcome(&mut self, idx: usize, double: bool, now: f64) -> Click {
+        let groups = self.disc_groups();
+        if let Some((k, _, _)) = self.collapsed_group(idx, &groups) {
+            self.group_anim_pending = Some(k.clone());
+            self.expanded_group = Some(k.clone());
+            self.expanded_by_click = Some((k, now));
+            return Click::Expanded;
+        }
+        if !double {
+            return Click::Select;
+        }
+        let finishes_expand = self.expanded_by_click.take().is_some_and(|(k, t)| {
+            now - t < EXPAND_CLICK_WINDOW && self.disc_info(idx).is_some_and(|d| d.0 == k)
+        });
+        if finishes_expand { Click::Select } else { Click::Play }
     }
 
     /// Enter / activation on a collapsed multi-disc card expands it to
@@ -2797,18 +2840,14 @@ impl Carousel {
                     };
                     if let Some(vi) = hit {
                         let idx = visible[vi];
-                        // A collapsed multi-disc card opens in place on
-                        // click (double-click too) — the player picks a
-                        // disc instead of launching disc 1.
-                        let groups = self.disc_groups();
-                        if let Some((k, _, _)) = self.collapsed_group(idx, &groups) {
-                            self.group_anim_pending = Some(k.clone());
-                            self.expanded_group = Some(k);
+                        let now = ctx.input(|i| i.time);
+                        let outcome = self.click_outcome(idx, resp.double_clicked(), now);
+                        if outcome == Click::Expanded {
                             if mode == Mode::Carousel {
                                 self.target = (vi as f32).clamp(0.0, max_index);
                                 self.wheel_settle_at = None;
                             }
-                        } else if resp.double_clicked() {
+                        } else if outcome == Click::Play {
                             // Selection already landed on press — the
                             // release only navigates / plays.
                             // Snap to the item and play it.
@@ -4707,6 +4746,29 @@ mod tests {
 
     /// Select-on-press semantics: plain press singles, Shift extends
     /// from the anchor, Ctrl toggles — all applied on mouse-down.
+    /// Double-clicking a closed disc set only opens it: the second click
+    /// lands on disc 1 (now under the pointer) and used to launch it.
+    /// Double-clicking a disc of the open set plays it.
+    #[test]
+    fn double_click_on_a_closed_set_expands_without_playing() {
+        let names = ["Galerians (USA) (Disc 1)", "Galerians (USA) (Disc 2)", "Gran Turismo 2 (USA)"];
+        let mut c = Carousel::new();
+        c.rom_mode = true;
+        c.items = names
+            .iter()
+            .map(|n| Carousel::rom_item(PathBuf::from(format!("{n}.cue")), &|_| None, &None, "PSX"))
+            .collect();
+        // First click of the double-click: expands.
+        assert_eq!(c.click_outcome(0, false, 10.0), Click::Expanded);
+        // Second click (reported as the double-click), on disc 1 now.
+        assert_eq!(c.click_outcome(0, true, 10.2), Click::Select, "no launch");
+        // A real double-click on a disc of the open set plays it.
+        assert_eq!(c.click_outcome(1, false, 12.0), Click::Select);
+        assert_eq!(c.click_outcome(1, true, 12.2), Click::Play);
+        // Ordinary cards play on double-click.
+        assert_eq!(c.click_outcome(2, true, 13.0), Click::Play);
+    }
+
     /// Multi-disc games show as one card (lowest disc, title without
     /// the disc tag) until activated; then every disc lists in place,
     /// and moving the selection outside collapses the set again.

@@ -74,10 +74,9 @@ aruancpsx = { git = "https://github.com/aruantec/AES_CPS-X", branch = "main" }
 # Embedded NES core (AruanNEX); local builds use the working checkout
 # via the same ~/.cargo/config.toml `paths` override as the cores above.
 aruannex = { git = "https://github.com/aruantec/AES_NEX", branch = "main" }
-# Built-in replacement BIOS images (AruanBX: AES-PSX). A sibling checkout
-# until the repo is published — then switch to `git = ...` like the
-# cores above.
-aruanbx = { path = "../AruanBX/bx" }
+# Built-in replacement BIOS images (AruanBX: AES-PSX); local builds use
+# the working checkout via the same ~/.cargo/config.toml `paths` override.
+aruanbx = { git = "https://github.com/aruantec/AruanBX", branch = "main" }
 
 # POSIX kill()/SIGSTOP/SIGCONT for session stop+pause on unix.
 [target.'cfg(unix)'.dependencies]

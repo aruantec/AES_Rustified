@@ -551,6 +551,18 @@ impl Session {
     /// True while the session's pixels are produced in-process —
     /// WGC-hidden windows on Windows, the nested compositor off it,
     /// always for the embedded core.
+    /// The built-in core running the session and whether it draws on the
+    /// GPU (AruanPSX's hardware renderer) — None for an external emulator
+    /// captured through WGC. Feeds the stats overlay's source line.
+    pub fn builtin_core(&self) -> Option<(&'static str, bool)> {
+        match self {
+            Self::External(_) => None,
+            Self::Psx(s) => Some(("AruanPSX", s.hw_active())),
+            Self::Cps(_) => Some(("AruanCPSX", false)),
+            Self::Nes(_) | Self::Snes(_) | Self::N64(_) | Self::Gba(_) => Some(("AruanNEX", false)),
+        }
+    }
+
     pub fn embedded(&self) -> bool {
         match self {
             Self::External(s) => s.embedded(),
@@ -747,6 +759,17 @@ fn console_art(art_dir: Option<&Path>, key: &str) -> Vec<library::CoverSrc> {
 
 /// The section tile's catalog key — stored in the synthetic
 /// `emu:<key>` dir so strip reordering can't break key↔tile mapping.
+/// A section's render options as the panel shows them: its own picture
+/// settings, with the app-wide stats overlay options (a section switch
+/// must not turn the overlay off).
+fn section_render(cfg: &settings::Emulation, key: &str) -> settings::RenderOpts {
+    let mut r = cfg.render.get(key).cloned().unwrap_or_default();
+    if let Some(st) = &cfg.stats {
+        r.apply_stats(st);
+    }
+    r
+}
+
 fn section_key(sec: &library::Album) -> String {
     sec.dir
         .to_str()
@@ -1529,7 +1552,7 @@ impl EmuView {
         }
         // Per-section render options (Lacrima's SectionSettings) —
         // the panel edits this live copy.
-        self.render = cfg.render.get(&key).cloned().unwrap_or_default();
+        self.render = section_render(cfg, &key);
         self.items = cfg
             .games
             .get(&key)
@@ -2284,13 +2307,18 @@ pub fn view(
         r.tint
             .store((tr as u32) << 16 | (tg as u32) << 8 | tb as u32, Relaxed);
     }
-    // Per-section write-through (Lacrima's SectionSettings AutoSave).
+    // Per-section write-through (Lacrima's SectionSettings AutoSave);
+    // the stats overlay options go to the app-wide slot, and edits made
+    // in the Re/Decomp view arrive from there.
     if emu.render_dirty {
         emu.render_dirty = false;
         if let Some(k) = emu.loaded_key.clone() {
             cfg.render.insert(k, emu.render.clone());
         }
+        cfg.stats = Some(emu.render.stats());
         emu.settings_dirty = true;
+    } else if let Some(st) = cfg.stats {
+        emu.render.apply_stats(&st);
     }
     // DisableVSync — Lacrima unthrottles the capture host's render
     // loop. Our presentation is repaint-driven, so the equivalent is
@@ -5482,16 +5510,11 @@ fn draw_session(
     // bottom-left panel at RenderOverlayOpacity with capture fps /
     // frametime, optional GPU info, and the frametime graph.
     if emu.render.stats_overlay && matches!(session.status(), xenia::Status::Capturing) {
-        draw_stats_overlay(
-            painter,
-            rect,
-            &mut emu.fx,
-            &emu.render,
-            emu.gpu_cap.is_some(),
-            &emu.gpu_err,
-            alpha,
-            s,
-        );
+        let source = match session.builtin_core() {
+            Some((core, gpu)) => StatsSource::Builtin { core, gpu },
+            None => StatsSource::Capture { gpu_live: emu.gpu_cap.is_some(), gpu_err: emu.gpu_err.as_deref() },
+        };
+        draw_stats_overlay(painter, rect, &mut emu.fx, &emu.render, source, alpha, s);
     }
 
     // Input-tunnel state badge — bottom-right, doubles as the
@@ -5603,16 +5626,45 @@ fn draw_preparing_card(painter: &egui::Painter, rect: Rect, game: &str, what: &s
     );
 }
 
+/// Where the frames in the stats overlay come from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum StatsSource<'a> {
+    /// An external emulator's window captured through WGC (zero-copy DX12
+    /// interop when `gpu_live`, else the CPU mirror, with the interop
+    /// failure if there was one).
+    Capture { gpu_live: bool, gpu_err: Option<&'a str> },
+    /// A built-in core drawing in-process: nothing is captured — its
+    /// frames are handed over directly (CPU-rendered, or on the GPU for
+    /// AruanPSX's hardware renderer).
+    Builtin { core: &'static str, gpu: bool },
+}
+
+impl StatsSource<'_> {
+    /// The overlay's three labels: frame rate, frame time, source.
+    fn labels(&self) -> (&'static str, &'static str, String) {
+        match *self {
+            Self::Capture { gpu_live: true, .. } => ("Capture FPS", "Capture frame time", "WGC — DX12 interop".into()),
+            Self::Capture { gpu_err: Some(e), .. } => ("Capture FPS", "Capture frame time", format!("WGC — CPU capture ({e})")),
+            Self::Capture { .. } => ("Capture FPS", "Capture frame time", "WGC — CPU capture".into()),
+            Self::Builtin { core, gpu } => (
+                "FPS",
+                "Frame time",
+                format!("{core} — built-in core ({} render)", if gpu { "GPU" } else { "CPU" }),
+            ),
+        }
+    }
+}
+
 pub(crate) fn draw_stats_overlay(
     painter: &egui::Painter,
     rect: Rect,
     fx: &mut CapFx,
     render: &settings::RenderOpts,
-    gpu_live: bool,
-    gpu_err: &Option<String>,
+    source: StatsSource,
     alpha: f32,
     s: f32,
 ) {
+    let (fps_label, ft_label, source_label) = source.labels();
     let op = (render.overlay_opacity * alpha).clamp(0.0, 1.0);
     if op <= 0.01 {
         return;
@@ -5656,30 +5708,9 @@ pub(crate) fn draw_stats_overlay(
         painter.text(Pos2::new(x, *y), Align2::LEFT_CENTER, txt, fid.clone(), c);
         *y += line_h;
     };
-    line(
-        painter,
-        format!("Capture FPS: {:.1}", fx.stats_fps),
-        white,
-        &mut y,
-    );
-    line(
-        painter,
-        format!("Capture frame time: {:.2} ms", fx.stats_ft_ms),
-        white,
-        &mut y,
-    );
-    line(
-        painter,
-        if gpu_live {
-            "WGC — DX12 interop".to_string()
-        } else if let Some(e) = gpu_err {
-            format!("WGC — CPU capture ({e})")
-        } else {
-            "WGC — CPU capture".to_string()
-        },
-        amber,
-        &mut y,
-    );
+    line(painter, format!("{fps_label}: {:.1}", fx.stats_fps), white, &mut y);
+    line(painter, format!("{ft_label}: {:.2} ms", fx.stats_ft_ms), white, &mut y);
+    line(painter, source_label, amber, &mut y);
     if let Some(g) = gpu {
         line(painter, format!("GPU: {g}"), gray, &mut y);
     }
@@ -7824,6 +7855,46 @@ mod tests {
         let res = emu.launch_rx.take().expect("worker started").recv().unwrap();
         assert!(res.is_err(), "a non-SNES file must be refused (→ RetroArch)");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Turning the stats overlay on in one section keeps it on in the
+    /// next: it used to be stored per section, so every section switch
+    /// loaded that section's "off".
+    #[test]
+    fn stats_overlay_stays_on_across_sections() {
+        let mut cfg = settings::Emulation::default();
+        let mut a = settings::RenderOpts::default();
+        a.stats_overlay = true;
+        a.frametime_graph = true;
+        a.brightness = 1.5;
+        cfg.render.insert("PSX".into(), a.clone());
+        cfg.stats = Some(a.stats());
+        // Another section with its own (older) values.
+        let mut b = settings::RenderOpts::default();
+        b.brightness = 0.8;
+        cfg.render.insert("GBA".into(), b);
+        let r = section_render(&cfg, "GBA");
+        assert!(r.stats_overlay && r.frametime_graph, "overlay kept");
+        assert_eq!(r.brightness, 0.8, "the section's own picture options stay");
+        // A section never opened before gets it too.
+        assert!(section_render(&cfg, "N64").stats_overlay);
+    }
+
+    /// The stats overlay names a built-in core instead of claiming a WGC
+    /// capture (internal cores were all labelled "WGC — CPU capture");
+    /// external emulators keep the capture wording.
+    #[test]
+    fn stats_overlay_labels_follow_the_frame_source() {
+        let s = Session::Gba(gba::Session::dummy(PathBuf::from("g.gba")));
+        assert_eq!(s.builtin_core(), Some(("AruanNEX", false)));
+        let (fps, ft, src) = StatsSource::Builtin { core: "AruanNEX", gpu: false }.labels();
+        assert_eq!((fps, ft, src.as_str()), ("FPS", "Frame time", "AruanNEX — built-in core (CPU render)"));
+        let (_, _, src) = StatsSource::Builtin { core: "AruanPSX", gpu: true }.labels();
+        assert_eq!(src, "AruanPSX — built-in core (GPU render)");
+        let (fps, _, src) = StatsSource::Capture { gpu_live: false, gpu_err: Some("no adapter") }.labels();
+        assert_eq!((fps, src.as_str()), ("Capture FPS", "WGC — CPU capture (no adapter)"));
+        let (_, _, src) = StatsSource::Capture { gpu_live: true, gpu_err: None }.labels();
+        assert_eq!(src, "WGC — DX12 interop");
     }
 
     /// GBA defaults to AruanNEX too (the section picks the GBA core, which

@@ -639,6 +639,7 @@ impl Session {
     }
 
     /// The setting (`AUTO` or a fixed scale).
+    #[cfg(test)]
     pub fn upscale(&self) -> u32 {
         self.upscale.load(Ordering::Relaxed)
     }
@@ -653,6 +654,7 @@ impl Session {
         self.vi_filters.store(on, Ordering::Relaxed);
     }
 
+    #[cfg(test)]
     pub fn vi_filters(&self) -> bool {
         self.vi_filters.load(Ordering::Relaxed)
     }

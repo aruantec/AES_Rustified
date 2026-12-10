@@ -12,7 +12,9 @@ AES Oxide is a **multi-system emulator and multimedia player** in one app:
 - **Built-in emulation** — its own emulator cores run inside the app, written from public hardware
   documentation: PlayStation (AruanPSX), Capcom CPS-1/2/3 arcade boards (AruanCPSX), and NES,
   Super Nintendo with its cartridge coprocessors, Nintendo 64 and Game Boy Advance (AruanNEX).
-  Games run in-process with save states, battery saves and debug tools.
+  Games run in-process with save states, battery saves and debug tools. No console BIOS dumps
+  are needed: the PlayStation boots with **AES-PSX**, our own BIOS written from public hardware
+  documentation (AruanBX), and the GBA core brings its own BIOS functions.
 - **More systems through external emulators** — Xbox and Xbox 360, Dreamcast, PS2, PS3, PS4,
   GameCube, Wii, Wii U and Switch, plus RetroArch for Genesis, 3DS, PSP, Saturn and
   MAME arcade: each launches in its emulator and is captured into the same view, with managed
@@ -116,7 +118,7 @@ to RetroArch (install the matching RetroArch core from the section card).
 
 | Section | Core | What it needs |
 |---|---|---|
-| PSX | AruanPSX | Nothing — it boots with the built-in **AES-PSX** BIOS (our own, from AruanBX). BIOS dumps (`scph*.bin`) dropped in `Emulators\PSX\AruanPSX\bios` appear in the BIOS selector on the AruanPSX row |
+| PSX | AruanPSX | Nothing — it boots with **AES-PSX**, our own built-in BIOS (AruanBX), written from public hardware documentation with no Sony code. BIOS dumps (`scph*.bin`) dropped in `Emulators\PSX\AruanPSX\bios` appear in the BIOS selector on the AruanPSX row |
 | FBN | AruanCPSX | Nothing — CPS-1, CPS-2 and CPS-3 sets run as-is |
 | NES | AruanNEX | Nothing |
 | SNES | AruanNEX | Nothing for most games; see coprocessor firmware below |

@@ -2313,7 +2313,11 @@ pub fn view(
     if view.render_dirty {
         view.render_dirty = false;
         emu_cfg.render.insert("DECOMP".into(), view.render.clone());
+        emu_cfg.stats = Some(view.render.stats());
         view.settings_dirty = true;
+    } else if let Some(st) = emu_cfg.stats {
+        // Changed in the emulation view: the overlay options are app-wide.
+        view.render.apply_stats(&st);
     }
     // DisableVSync — the presentation is repaint-driven, so the
     // equivalent is a continuous repaint while the capture shows:
@@ -3641,16 +3645,11 @@ fn draw_capture(
     // Statistics overlay (Lacrima's PortalCaptureStatsOverlay) —
     // the same bottom-left panel the emulation capture draws.
     if view.render.stats_overlay && matches!(&status, xenia::Status::Capturing) {
-        crate::emulation::draw_stats_overlay(
-            painter,
-            rect,
-            &mut view.fx,
-            &view.render,
-            view.gpu_cap.is_some(),
-            &view.gpu_err,
-            alpha,
-            s,
-        );
+        let source = crate::emulation::StatsSource::Capture {
+            gpu_live: view.gpu_cap.is_some(),
+            gpu_err: view.gpu_err.as_deref(),
+        };
+        crate::emulation::draw_stats_overlay(painter, rect, &mut view.fx, &view.render, source, alpha, s);
     }
 
     // Input-tunnel state badge — bottom-right, doubles as the

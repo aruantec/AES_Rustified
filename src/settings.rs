@@ -503,6 +503,11 @@ pub struct Emulation {
     /// Per-section capture/render options (Lacrima's RenderOptions
     /// overlay, "Rendering" tab) — keyed by section key.
     pub render: std::collections::BTreeMap<String, RenderOpts>,
+    /// The stats overlay options, shared by every section: they used to
+    /// live in each section's `render` entry, so the overlay switched off
+    /// whenever another section loaded. None until first set (older
+    /// settings files keep their per-section values until then).
+    pub stats: Option<StatsOpts>,
     /// Slug set of the Re/Decomp view's "Favorites" tab.
     pub decomp_favorites: Vec<String>,
     /// Per-slug exe choices for multi-exe re/decomp installs — the
@@ -543,6 +548,42 @@ fn de_tex_filter<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error>
         F::B(false) => DEFAULT_TEX_FILTER,
         F::N(n) => n.min(3),
     })
+}
+
+/// The stats overlay's options — app-wide, not per section.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct StatsOpts {
+    pub stats_overlay: bool,
+    pub frametime_graph: bool,
+    pub gpu_info: bool,
+    pub overlay_opacity: f32,
+}
+
+impl Default for StatsOpts {
+    fn default() -> Self {
+        RenderOpts::default().stats()
+    }
+}
+
+impl RenderOpts {
+    /// The stats overlay part of these options.
+    pub fn stats(&self) -> StatsOpts {
+        StatsOpts {
+            stats_overlay: self.stats_overlay,
+            frametime_graph: self.frametime_graph,
+            gpu_info: self.gpu_info,
+            overlay_opacity: self.overlay_opacity,
+        }
+    }
+
+    /// Take the shared stats overlay options.
+    pub fn apply_stats(&mut self, s: &StatsOpts) {
+        self.stats_overlay = s.stats_overlay;
+        self.frametime_graph = s.frametime_graph;
+        self.gpu_info = s.gpu_info;
+        self.overlay_opacity = s.overlay_opacity;
+    }
 }
 
 /// Capture presentation options, persisted per emulation section —
@@ -668,6 +709,7 @@ impl Default for Emulation {
             selected_fbn_core: String::new(),
             selected_arcade_core: String::new(),
             render: Default::default(),
+            stats: None,
             decomp_favorites: Default::default(),
             decomp_bins: Default::default(),
         }
