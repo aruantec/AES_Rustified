@@ -3,14 +3,25 @@
 **AES Oxide is a Rust/egui port of [AES_Lacrima](https://github.com/aruantec/AES_Lacrima).**
 
 AES stands for **"Aruan's Entertainment Software"**, formerly known as **@ES** in a small emulation
-community. AES_Lacrima is a personal research project, emulation frontend and multimedia app
-created with the Avalonia UI framework — this port brings it to Rust with
-[egui](https://github.com/emilk/egui). It's by no means the perfect project, but it helps me learn
-how to use the framework.
+community. AES_Lacrima is a personal research project created with the Avalonia UI framework — this
+port brings it to Rust with [egui](https://github.com/emilk/egui). It's by no means the perfect
+project, but it helps me learn.
 
-This port focuses on the multimedia side: a cover-flow carousel and card grids for the music
-library, local folder scanning, online media playback (YouTube and friends via yt-dlp), playlist
-import/export, a metadata editor, an equalizer, and the spectrum-driven shader backgrounds.
+AES Oxide is a **multi-system emulator and multimedia player** in one app:
+
+- **Built-in emulation** — its own emulator cores run inside the app, written from public hardware
+  documentation: PlayStation (AruanPSX), Capcom CPS-1/2/3 arcade boards (AruanCPSX), and NES,
+  Super Nintendo with its cartridge coprocessors, Nintendo 64 and Game Boy Advance (AruanNEX).
+  Games run in-process with save states, battery saves and debug tools.
+- **More systems through external emulators** — Xbox and Xbox 360, Dreamcast, PS2, PS3, PS4,
+  GameCube, Wii, Wii U and Switch, plus RetroArch for Genesis, 3DS, PSP, Saturn and
+  MAME arcade: each launches in its emulator and is captured into the same view, with managed
+  downloads and per-game settings.
+- **A game library** — section strips and cover grids, metadata and box-art lookup, per-game
+  configuration.
+- **A music and media player** — a cover-flow carousel and card grids for the music library, local
+  folder scanning, online media playback (YouTube and friends via yt-dlp), playlist import/export,
+  a metadata editor, an equalizer, and spectrum-driven shader backgrounds.
 
 Some of the included shaders react to the music by using the player's spectrum data (`iChannel0`
 is fed a 512-wide spectrum texture every frame).
@@ -105,10 +116,12 @@ to RetroArch (install the matching RetroArch core from the section card).
 
 | Section | Core | What it needs |
 |---|---|---|
-| PSX | AruanPSX | A PlayStation BIOS (`scph*.bin`) in `Emulators\PSX\AruanPSX\bios`, or a path on the AruanPSX row |
+| PSX | AruanPSX | Nothing — it boots with the built-in **AES-PSX** BIOS (our own, from AruanBX). BIOS dumps (`scph*.bin`) dropped in `Emulators\PSX\AruanPSX\bios` appear in the BIOS selector on the AruanPSX row |
 | FBN | AruanCPSX | Nothing — CPS-1, CPS-2 and CPS-3 sets run as-is |
 | NES | AruanNEX | Nothing |
 | SNES | AruanNEX | Nothing for most games; see coprocessor firmware below |
+| N64 | AruanNEX | Nothing — the console's boot ROM is not needed. Saves (EEPROM, SRAM, FlashRAM, Controller Pak) live in `Emulators\N64\AruanNEX\saves`; save files from another emulator that sit next to the ROM under the same name (`.eep`/`.eeprom`, `.sra`/`.ram`, `.fla`, `.mpk`/`.pak`) are imported on the first launch |
+| GBA | AruanNEX | Nothing — no BIOS dump is needed. Saves (SRAM, Flash, EEPROM) live in `Emulators\GBA\AruanNEX\saves` and are detected automatically; a `.sav` file next to the ROM under the same name is imported on the first launch. The cartridge clock (e.g. Pokémon Ruby / Sapphire) follows your PC's local time |
 
 **SNES coprocessor firmware.** A few SNES cartridge chips contain a program ROM of their own.
 AruanNEX does not ship those images; dump them from your own cartridges and copy them into
@@ -129,7 +142,21 @@ Cartridge dumps that already carry the firmware appended after the game data wor
 separate file. SuperFX, SA-1, S-DD1, SPC7110, OBC1 and S-RTC games need no firmware.
 
 In-game keys for the built-in cores: `F5` save state, `F7` load state, `F6` next slot,
-`F9` debug dump (written to `%TEMP%`), `Ctrl+R` reset (NES / SNES).
+`F9` debug dump (written to `%TEMP%`), `Ctrl+R` reset (NES / SNES / N64 / GBA).
+
+GBA controls: `X` / `Z` (or the gamepad's East / South buttons) = A / B, `Q` / `W` = L / R,
+`Enter` / `Backspace` = Start / Select, arrow keys or the d-pad to move.
+
+N64 controls: the arrow keys or the gamepad's left stick move the analog stick; `Z` / `A` = A / B,
+`E` (or the left trigger) = Z, `Q` / `W` = L / R, `Enter` = Start, `I` `J` `K` `L` or the right
+stick = the C buttons (`X` / `S` and the gamepad's East / North buttons are C-down / C-left), and
+the gamepad's d-pad is the D-pad.
+
+N64 picture options (right-click the game): **Internal Resolution** draws a sharper copy of every
+frame for the screen while the game's own framebuffer stays at native resolution, so effects that
+read it back keep working. **Auto** (the default) picks the highest scale (up to 4x) that keeps the
+game at full speed on your PC and steps down when a scene gets heavy; 1x–4x fix the scale; **VI Filters** off drops the console's anti-alias/de-dither blur for
+a crisper image.
 
 ## Build
 

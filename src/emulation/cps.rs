@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use aruancpsx::cps1::{self, Cps1};
 use aruancpsx::cps2::{Cps2, Inputs};
@@ -653,15 +653,14 @@ fn run(roms: Roms, w: Worker) {
     let max_q = cps1::AUDIO_HZ as usize * 15 / 100;
     let mut scratch = Vec::new();
     let mut rot = Rotated::default();
-    let t0 = Instant::now();
-    let mut emulated = 0u64;
+    let mut pacer = psx::Pacer::new();
     while !w.stop.load(Ordering::Relaxed) {
         let req = w.state_req.lock().unwrap_or_else(|p| p.into_inner()).take();
         if let Some(req) = req {
             let msg = handle_state(&mut emu, &w.game, req);
             if matches!(req, StateReq::Load(_)) {
                 audio.lock().unwrap_or_else(|p| p.into_inner()).clear();
-                emulated = (t0.elapsed().as_secs_f64() * rate) as u64;
+                pacer.restart();
                 // Show the restored picture even while paused.
                 w.publish(&emu, &mut scratch, &mut rot);
             }
@@ -679,20 +678,21 @@ fn run(roms: Roms, w: Worker) {
             if w.vertical() != (rot.width == cps1::video::HEIGHT) && emu.frame_count() > 0 {
                 w.publish(&emu, &mut scratch, &mut rot);
             }
-            emulated = (t0.elapsed().as_secs_f64() * rate) as u64;
+            pacer.restart();
             std::thread::sleep(Duration::from_millis(10));
             continue;
         }
         emu.set_inputs(panel_inputs(w.pad.load(Ordering::Relaxed) as u16));
         emu.run_frame();
-        emulated += 1;
         let samples = emu.take_audio();
+        let mut show = true;
         if w.turbo.load(Ordering::Relaxed) {
             audio.lock().unwrap_or_else(|p| p.into_inner()).clear();
-            emulated = (t0.elapsed().as_secs_f64() * rate) as u64;
+            pacer.restart();
         } else {
             {
                 let mut q = audio.lock().unwrap_or_else(|p| p.into_inner());
+                psx::keep_audio_lead(&mut q, cps1::AUDIO_HZ);
                 for s in samples.chunks_exact(2) {
                     q.push_back((s[0], s[1]));
                 }
@@ -700,13 +700,12 @@ fn run(roms: Roms, w: Worker) {
                     q.pop_front();
                 }
             }
-            let target = Duration::from_secs_f64(emulated.saturating_sub(6) as f64 / rate);
-            let el = t0.elapsed();
-            if target > el {
-                std::thread::sleep(target - el);
-            } else if el - target > Duration::from_millis(250) {
-                emulated = (el.as_secs_f64() * rate) as u64;
+            let pace = pacer.next(rate);
+            if !pace.wait.is_zero() {
+                std::thread::sleep(pace.wait);
             }
+            // Catching up: emulated (its audio counts) but not shown.
+            show = pace.show;
         }
         // Orientation verdict from the core — cached in the ROM's
         // .meta so the next launch starts the right way round.
@@ -717,8 +716,10 @@ fn run(roms: Roms, w: Worker) {
                 emu_meta::save_detected_rotation(&w.game, d);
             }
         }
-        w.publish(&emu, &mut scratch, &mut rot);
-        w.gpu.arrived.fetch_add(1, Ordering::Relaxed);
+        if show {
+            w.publish(&emu, &mut scratch, &mut rot);
+            w.gpu.arrived.fetch_add(1, Ordering::Relaxed);
+        }
     }
     if let (Some(p), Some(bytes)) = (&nvram_file, emu.nvram()) {
         if let Some(dir) = p.parent() {

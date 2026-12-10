@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use aruannex::snes::{self, button, Inputs, Snes};
 use aruanpsx::buttons as b;
@@ -394,15 +394,14 @@ fn run(mut emu: Snes, w: Worker) {
     // ~150ms of stereo pairs at the core's output rate.
     let max_q = snes::AUDIO_HZ as usize * 15 / 100;
     let mut scratch = Vec::new();
-    let t0 = Instant::now();
-    let mut emulated = 0u64;
+    let mut pacer = psx::Pacer::new();
     while !w.stop.load(Ordering::Relaxed) {
         let req = w.state_req.lock().unwrap_or_else(|p| p.into_inner()).take();
         if let Some(req) = req {
             let msg = handle_state(&mut emu, &w.game, req);
             if matches!(req, StateReq::Load(_)) {
                 audio.lock().unwrap_or_else(|p| p.into_inner()).clear();
-                emulated = (t0.elapsed().as_secs_f64() * rate) as u64;
+                pacer.restart();
                 // Show the restored picture even while paused.
                 w.publish(&emu, &mut scratch);
             }
@@ -419,20 +418,21 @@ fn run(mut emu: Snes, w: Worker) {
             emu.reset();
         }
         if w.paused.load(Ordering::Relaxed) {
-            emulated = (t0.elapsed().as_secs_f64() * rate) as u64;
+            pacer.restart();
             std::thread::sleep(Duration::from_millis(10));
             continue;
         }
         emu.set_inputs(pad_inputs(w.pad.load(Ordering::Relaxed) as u16));
         emu.run_frame();
-        emulated += 1;
         let samples = emu.take_audio();
+        let mut show = true;
         if w.turbo.load(Ordering::Relaxed) {
             audio.lock().unwrap_or_else(|p| p.into_inner()).clear();
-            emulated = (t0.elapsed().as_secs_f64() * rate) as u64;
+            pacer.restart();
         } else {
             {
                 let mut q = audio.lock().unwrap_or_else(|p| p.into_inner());
+                psx::keep_audio_lead(&mut q, snes::AUDIO_HZ);
                 for s in samples.chunks_exact(2) {
                     q.push_back((s[0], s[1]));
                 }
@@ -440,21 +440,22 @@ fn run(mut emu: Snes, w: Worker) {
                     q.pop_front();
                 }
             }
-            let target = Duration::from_secs_f64(emulated.saturating_sub(6) as f64 / rate);
-            let el = t0.elapsed();
-            if target > el {
-                std::thread::sleep(target - el);
-            } else if el - target > Duration::from_millis(250) {
-                emulated = (el.as_secs_f64() * rate) as u64;
+            let pace = pacer.next(rate);
+            if !pace.wait.is_zero() {
+                std::thread::sleep(pace.wait);
             }
+            // Catching up: emulated (its audio counts) but not shown.
+            show = pace.show;
         }
         // Battery RAM goes to disk every ~5 s when it changed, so a
         // crash or a killed process can't lose a save.
         if emu.frame_count() % 300 == 0 {
             flush_battery(&emu, save_file.as_ref(), &mut saved);
         }
-        w.publish(&emu, &mut scratch);
-        w.gpu.arrived.fetch_add(1, Ordering::Relaxed);
+        if show {
+            w.publish(&emu, &mut scratch);
+            w.gpu.arrived.fetch_add(1, Ordering::Relaxed);
+        }
     }
     flush_battery(&emu, save_file.as_ref(), &mut saved);
     w.status.lock().unwrap_or_else(|p| p.into_inner()).status = xenia::Status::Exited;
@@ -463,6 +464,7 @@ fn run(mut emu: Snes, w: Worker) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn pad_maps_to_snes_buttons_by_position() {

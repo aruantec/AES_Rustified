@@ -4,10 +4,10 @@
 //! capture path fills (CPU mirror only — there's no shared-texture
 //! ring), so the presentation layer treats it identically.
 //!
-//! Frame pacing mirrors the crate's own `play` frontend: emulated
-//! frames are paced to `Emulator::refresh_rate` against a wall-clock
-//! start, resyncing when the drift exceeds 250 ms; Tab fast-forwards
-//! by skipping the pacing sleep and the audio push.
+//! Frames are paced to `Emulator::refresh_rate` by [`Pacer`] (shared by
+//! every embedded core): each one is presented on its own deadline and
+//! a hitch drops frames instead of bursting to catch up; Tab
+//! fast-forwards by skipping the pacing sleep and the audio push.
 
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -57,43 +57,83 @@ fn is_bios_sized(p: &Path) -> bool {
     p.is_file() && p.metadata().is_ok_and(|m| m.len() == BIOS_LEN)
 }
 
-/// First BIOS-looking file in `dir` — a flat 512 KiB image, with
-/// scph*/bios* names preferred over arbitrary dumps of the same size.
-fn find_bios(dir: &Path) -> Option<PathBuf> {
+/// Every BIOS-looking file in `dir` — flat 512 KiB images, scph*/bios*
+/// names first.
+fn list_bios(dir: &Path) -> Vec<PathBuf> {
     let mut hits: Vec<PathBuf> = std::fs::read_dir(dir)
-        .ok()?
+        .into_iter()
+        .flatten()
         .flatten()
         .map(|e| e.path())
         .filter(|p| is_bios_sized(p))
         .collect();
     hits.sort_by_key(|p| {
-        let n = p
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_lowercase();
-        !(n.contains("scph") || n.contains("bios")) as u8
+        let n = p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+        (!(n.contains("scph") || n.contains("bios")) as u8, n)
     });
-    hits.into_iter().next()
+    hits
 }
 
-/// BIOS resolution order: the configured path on the handler row,
-/// then the managed `AruanPSX/bios` dir, then installs a user may
-/// already have populated (DuckStation's `bios/`, RetroArch's
-/// `system/`) so the dump doesn't need copying twice.
-pub fn resolve_bios(cfg: &settings::Emulation) -> Option<PathBuf> {
-    if let Some(p) = cfg.emulators.get(super::ARUANPSX_HANDLER) {
-        let p = PathBuf::from(p.trim());
-        if is_bios_sized(&p) {
-            return Some(p);
+/// The selector value of the built-in AES-PSX BIOS (also what an empty
+/// setting means).
+pub const BUILTIN_BIOS: &str = "aes-psx";
+
+/// The BIOS a launch uses.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Bios {
+    /// AruanBX's own AES-PSX image — the default.
+    Builtin,
+    /// A dump file the user picked.
+    File(PathBuf),
+}
+
+impl Bios {
+    pub fn bytes(&self) -> Result<Vec<u8>, String> {
+        match self {
+            Bios::Builtin => Ok(aruanbx::psx::IMAGE.to_vec()),
+            Bios::File(p) => {
+                let b = std::fs::read(p).map_err(|e| format!("BIOS read failed: {e}"))?;
+                if b.len() != BIOS_LEN as usize {
+                    return Err("PSX BIOS must be a raw 512 KiB dump".into());
+                }
+                Ok(b)
+            }
         }
     }
-    let dirs = [
-        bios_dir(),
-        emu_dl::duckstation_dir().map(|d| d.join("bios")),
-        emu_dl::retroarch_dir().map(|d| d.join("system")),
-    ];
-    dirs.iter().flatten().find_map(|d| find_bios(d))
+}
+
+/// The BIOS the AruanPSX row selects: the built-in AES-PSX unless a dump
+/// file is chosen (a chosen file that went missing falls back to the
+/// built-in one instead of blocking the launch).
+pub fn resolve_bios(cfg: &settings::Emulation) -> Bios {
+    match cfg.emulators.get(super::ARUANPSX_HANDLER).map(|p| p.trim()) {
+        Some(p) if !p.is_empty() && p != BUILTIN_BIOS && is_bios_sized(Path::new(p)) => Bios::File(PathBuf::from(p)),
+        _ => Bios::Builtin,
+    }
+}
+
+/// What the BIOS selector offers: (label, setting value) — the built-in
+/// AES-PSX first, then every dump found in the managed `AruanPSX/bios`
+/// folder and in installs a user may already have populated
+/// (DuckStation's `bios/`, RetroArch's `system/`), then a configured
+/// file found nowhere else.
+pub fn bios_choices(cfg: &settings::Emulation) -> Vec<(String, String)> {
+    let mut out = vec![(aruanbx::psx::NAME.to_string(), BUILTIN_BIOS.to_string())];
+    let dirs = [bios_dir(), emu_dl::duckstation_dir().map(|d| d.join("bios")), emu_dl::retroarch_dir().map(|d| d.join("system"))];
+    let mut add = |p: PathBuf| {
+        let v = p.to_string_lossy().into_owned();
+        if !out.iter().any(|(_, o)| o.eq_ignore_ascii_case(&v)) {
+            let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            out.push((name, v));
+        }
+    };
+    for d in dirs.iter().flatten() {
+        list_bios(d).into_iter().for_each(&mut add);
+    }
+    if let Bios::File(p) = resolve_bios(cfg) {
+        add(p);
+    }
+    out
 }
 
 struct Shared {
@@ -101,6 +141,90 @@ struct Shared {
 }
 
 pub(crate) type AudioQueue = Arc<Mutex<VecDeque<(i16, i16)>>>;
+
+/// Frame pacing for every embedded core. Emulation is kept on the wall
+/// clock — each frame is due one period (at the core's CURRENT refresh
+/// rate, which an N64 changes with its video mode and alternates per
+/// interlaced field) after the previous one — so the game runs at full
+/// speed and produces its audio on time. Presentation is decoupled from
+/// it: a frame ahead of schedule waits for its deadline; a frame behind
+/// (after a hitch) is emulated at once to catch up, but shown only if
+/// the previous shown frame is at least 3/4 of a period old — otherwise
+/// it is skipped. Catching up used to show every frame back-to-back
+/// (bursts far above the refresh rate); dropping the late frames
+/// instead lost their audio (stutter). More than `MAX_BEHIND` behind,
+/// the schedule restarts from now.
+pub(crate) struct Pacer {
+    t0: Instant,
+    /// Seconds since `t0` the frame just emulated is due.
+    due: f64,
+    /// Seconds since `t0` the last frame was shown.
+    shown: f64,
+}
+
+/// How far emulation may fall behind before the missed time is given up
+/// instead of caught up.
+const MAX_BEHIND: f64 = 0.25;
+
+impl Pacer {
+    pub fn new() -> Self {
+        Self { t0: Instant::now(), due: 0.0, shown: f64::NEG_INFINITY }
+    }
+
+    /// Restart the schedule from now (resume, state load, fast-forward).
+    pub fn restart(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Count the frame just emulated at `rate`: how long to wait before
+    /// going on, and whether to present it.
+    pub fn next(&mut self, rate: f64) -> Pace {
+        let el = self.t0.elapsed();
+        self.next_at(el, rate)
+    }
+
+    /// [`Pacer::next`] with the time since the start given.
+    pub fn next_at(&mut self, el: Duration, rate: f64) -> Pace {
+        let el = el.as_secs_f64();
+        let period = 1.0 / rate.max(1.0);
+        self.due += period;
+        if el - self.due > MAX_BEHIND {
+            self.due = el;
+        }
+        let wait = (self.due - el).max(0.0);
+        let at = el + wait;
+        let show = at - self.shown >= period * 0.75;
+        if show {
+            self.shown = at;
+        }
+        let lag = Duration::from_secs_f64((el - self.due).max(0.0));
+        Pace { wait: Duration::from_secs_f64(wait), show, lag }
+    }
+}
+
+/// What [`Pacer::next`] decided for one frame.
+pub(crate) struct Pace {
+    /// Sleep this long first (the frame is ahead of its deadline).
+    pub wait: Duration,
+    /// Present it; false while catching up after a hitch.
+    pub show: bool,
+    /// How far emulation is behind the wall clock (zero when on time) —
+    /// what the audio backlog has to cover.
+    pub lag: Duration,
+}
+
+/// The audio backlog every core keeps (~100 ms) so a late frame or a
+/// sleep overshoot never starves the output callback. The emulation runs
+/// locked to the wall clock, so the backlog can't be built by running
+/// frames ahead: when the queue falls under a third of it (start, after
+/// a hitch or a state load) it is topped up with silence instead.
+pub(crate) fn keep_audio_lead(q: &mut VecDeque<(i16, i16)>, hz: u32) {
+    let lead = hz as usize / 10;
+    if q.len() < lead / 3 {
+        AUDIO_PADDED.fetch_add((lead - q.len()) as u64, Ordering::Relaxed);
+        q.resize(lead, (0, 0));
+    }
+}
 
 /// A running embedded AruanPSX core. Mirrors the `xenia::Session`
 /// surface the capture view drives; `gpu_state()` always reports no
@@ -159,9 +283,9 @@ fn accepts_disc(ext: &str) -> bool {
 }
 
 impl Session {
-    /// Load the disc and start the emulation worker. `bios` must be
-    /// a raw 512 KiB dump — `resolve_bios` finds one.
-    pub fn start(bios: &Path, game: &Path) -> Result<Self, String> {
+    /// Load the disc and start the emulation worker with `bios`
+    /// (`resolve_bios`).
+    pub fn start(bios: &Bios, game: &Path) -> Result<Self, String> {
         // AruanPSX loads .cue/.bin, CloneCD .img/.ccd and PS1
         // EBOOT.PBP packages — chd/ecm are DuckStation territory; say so
         // instead of dying on a cue parse of an unrelated binary.
@@ -175,10 +299,7 @@ impl Session {
                 "AruanPSX loads .cue/.bin/.img/.pbp discs — set DuckStation as the PSX default for .{ext}"
             ));
         }
-        let bios = std::fs::read(bios).map_err(|e| format!("BIOS read failed: {e}"))?;
-        if bios.len() != BIOS_LEN as usize {
-            return Err("PSX BIOS must be a raw 512 KiB dump".into());
-        }
+        let bios = bios.bytes()?;
         let disc = Disc::load(game).map_err(|e| format!("Disc load failed: {e}"))?;
         // Give the BIOS drop-in folder a concrete existence so the
         // launch notice points at a real directory.
@@ -546,6 +667,38 @@ impl Gamepad {
     /// connected pads — d-pad, face buttons, triggers, Select/Start,
     /// plus the left stick as a digital d-pad at 0.5.
     pub fn bits(&self) -> u16 {
+        self.collect(true)
+    }
+
+    /// `bits` without the left stick folded into the d-pad — for a core
+    /// with a real analog stick (`sticks`).
+    pub fn digital(&self) -> u16 {
+        self.collect(false)
+    }
+
+    /// Left and right stick (-1..1, up positive), each the most
+    /// deflected one across connected pads.
+    pub fn sticks(&self) -> ([f32; 2], [f32; 2]) {
+        use gilrs::Axis;
+        let (mut l, mut r) = ([0.0f32; 2], [0.0f32; 2]);
+        let Some(g) = &self.gilrs else {
+            return (l, r);
+        };
+        let mag = |v: [f32; 2]| v[0] * v[0] + v[1] * v[1];
+        for (_, pad) in g.gamepads() {
+            let pl = [pad.value(Axis::LeftStickX), pad.value(Axis::LeftStickY)];
+            let pr = [pad.value(Axis::RightStickX), pad.value(Axis::RightStickY)];
+            if mag(pl) > mag(l) {
+                l = pl;
+            }
+            if mag(pr) > mag(r) {
+                r = pr;
+            }
+        }
+        (l, r)
+    }
+
+    fn collect(&self, stick_dpad: bool) -> u16 {
         use aruanpsx::buttons as b;
         use gilrs::{Axis, Button};
         let mut bits = 0u16;
@@ -581,6 +734,9 @@ impl Gamepad {
             }
             if self.unknown.contains(&(id, 9)) {
                 bits |= b::START;
+            }
+            if !stick_dpad {
+                continue;
             }
             let (x, y) = (pad.value(Axis::LeftStickX), pad.value(Axis::LeftStickY));
             if x < -0.5 {
@@ -649,7 +805,7 @@ fn run(
     // Non-zero: the next hw frame re-seeds the renderer (`resync_op`).
     // 1 after FMV (24bpp frames dropped their ops), 2 after a state load.
     let mut hw_resync = 0u8;
-    let t0 = Instant::now();
+    let mut pacer = Pacer::new();
     let mut emulated = 0u64;
     let aq_log = std::env::var_os("AES_PSX_AQLOG").is_some();
     let mut aq_min = usize::MAX;
@@ -680,7 +836,7 @@ fn run(
                             last_vram = None;
                             hw_resync = 2;
                             audio.lock().unwrap_or_else(|p| p.into_inner()).clear();
-                            emulated = (t0.elapsed().as_secs_f64() * emu.refresh_rate()) as u64;
+                            pacer.restart();
                             // Show the restored picture at once (even while
                             // paused) through the CPU path, as FMV frames
                             // do; the next frame resumes the hw path.
@@ -699,7 +855,7 @@ fn run(
             // Keep the pacing baseline current so resume doesn't
             // burst frames to catch up; the audio ring drains to
             // silence on its own.
-            emulated = (t0.elapsed().as_secs_f64() * emu.refresh_rate()) as u64;
+            pacer.restart();
             std::thread::sleep(Duration::from_millis(10));
             continue;
         }
@@ -725,10 +881,11 @@ fn run(
         emulated += 1;
         if turbo.load(Ordering::Relaxed) {
             audio.lock().unwrap_or_else(|p| p.into_inner()).clear();
-            emulated = (t0.elapsed().as_secs_f64() * emu.refresh_rate()) as u64;
+            pacer.restart();
         } else {
             {
                 let mut q = audio.lock().unwrap_or_else(|p| p.into_inner());
+                keep_audio_lead(&mut q, SRC_RATE as u32);
                 for s in emu.take_audio().chunks_exact(2) {
                     q.push_back((s[0], s[1]));
                 }
@@ -750,18 +907,12 @@ fn run(
                     }
                 }
             }
-            // Run ~100 ms ahead of wallclock so the audio queue holds
-            // a real backlog — it otherwise hovers near-empty and a
-            // thread::sleep overshoot (Windows granularity ~15 ms)
-            // starves the callback into audible gaps.
-            let target = Duration::from_secs_f64(
-                emulated.saturating_sub(6) as f64 / emu.refresh_rate(),
-            );
-            let el = t0.elapsed();
-            if target > el {
-                std::thread::sleep(target - el);
-            } else if el - target > Duration::from_millis(250) {
-                emulated = (el.as_secs_f64() * emu.refresh_rate()) as u64;
+            // Present on the frame's deadline. The hw path can't skip a
+            // frame (its op stream must be replayed in full), so frames
+            // run to catch up are shown at once.
+            let pace = pacer.next(emu.refresh_rate());
+            if !pace.wait.is_zero() {
+                std::thread::sleep(pace.wait);
             }
         }
         if emu.hw_render() && !emu.gpu_display_is_24bpp() {
@@ -1059,11 +1210,24 @@ pub(crate) fn publish_frame(
 }
 
 /// Samples dropped by the callback hitting an empty queue (diag).
-static AUDIO_UNDERRUNS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static AUDIO_UNDERRUNS: AtomicU64 = AtomicU64::new(0);
+/// Silence samples `keep_audio_lead` inserted (a gap the listener hears
+/// just like an underrun) — diagnostics.
+pub(crate) static AUDIO_PADDED: AtomicU64 = AtomicU64::new(0);
 
 /// Open the default output device; the callback linearly resamples
 /// the `src_rate` stereo queue to the device rate (same shape as the
 /// crate's own frontends). `None` runs the session silent.
+/// Dynamic rate control for the audio output: the emulation runs on the
+/// wall clock and the sound card on its own crystal, so a fixed
+/// resampling step slowly drains or overfills the queue (an underrun —
+/// a held sample, audible as a stutter — or a cap drop). Playing up to
+/// 0.5% faster/slower, in proportion to how far the queue is from its
+/// target, keeps it there; 0.5% is far below an audible pitch change.
+pub(crate) fn rate_trim(fill: usize, target: f64) -> f64 {
+    1.0 + ((fill as f64 - target) / target * 0.005).clamp(-0.005, 0.005)
+}
+
 pub(crate) fn start_audio(queue: AudioQueue, src_rate: f64) -> Option<cpal::Stream> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     let dev = cpal::default_host().default_output_device()?;
@@ -1074,11 +1238,12 @@ pub(crate) fn start_audio(queue: AudioQueue, src_rate: f64) -> Option<cpal::Stre
     if channels == 0 {
         return None;
     }
-    let step = src_rate / rate as f64;
+    let base = src_rate / rate as f64;
+    let target = src_rate / 10.0;
     let mut pos = 0.0f64;
     let mut cur = (0i16, 0i16);
     let mut next = (0i16, 0i16);
-    let mut pull = move |q: &mut VecDeque<(i16, i16)>| -> (f32, f32) {
+    let mut pull = move |q: &mut VecDeque<(i16, i16)>, step: f64| -> (f32, f32) {
         pos += step;
         while pos >= 1.0 {
             pos -= 1.0;
@@ -1102,8 +1267,9 @@ pub(crate) fn start_audio(queue: AudioQueue, src_rate: f64) -> Option<cpal::Stre
                 config.clone(),
                 move |out: &mut [f32], _| {
                     let mut q = queue.lock().unwrap_or_else(|p| p.into_inner());
+                    let step = base * rate_trim(q.len(), target);
                     for frame in out.chunks_mut(channels) {
-                        let (l, r) = pull(&mut q);
+                        let (l, r) = pull(&mut q, step);
                         frame[0] = l;
                         for s in frame.iter_mut().skip(1) {
                             *s = r;
@@ -1120,8 +1286,9 @@ pub(crate) fn start_audio(queue: AudioQueue, src_rate: f64) -> Option<cpal::Stre
                 config,
                 move |out: &mut [i16], _| {
                     let mut q = queue.lock().unwrap_or_else(|p| p.into_inner());
+                    let step = base * rate_trim(q.len(), target);
                     for frame in out.chunks_mut(channels) {
-                        let (l, r) = pull(&mut q);
+                        let (l, r) = pull(&mut q, step);
                         frame[0] = (l * 32767.0) as i16;
                         for s in frame.iter_mut().skip(1) {
                             *s = (r * 32767.0) as i16;
@@ -1142,6 +1309,126 @@ pub(crate) fn start_audio(queue: AudioQueue, src_rate: f64) -> Option<cpal::Stre
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs `works` (per-frame emulation times) through the pacer on a
+    /// simulated clock; returns the gaps between presented frames and the
+    /// simulated time at the end.
+    fn simulate(rate: f64, works: &[Duration]) -> (Vec<Duration>, Duration) {
+        let mut p = Pacer::new();
+        let mut t = Duration::ZERO;
+        let mut shown = Vec::new();
+        for &w in works {
+            t += w;
+            let pace = p.next_at(t, rate);
+            t += pace.wait;
+            if pace.show {
+                shown.push(t);
+            }
+        }
+        (shown.windows(2).map(|w| w[1] - w[0]).collect(), t)
+    }
+
+    fn present_gaps(rate: f64, works: &[Duration]) -> Vec<Duration> {
+        simulate(rate, works).0
+    }
+
+    #[test]
+    fn pacer_never_bursts_after_a_hitch() {
+        let period = Duration::from_secs_f64(1.0 / 60.0);
+        let mut works = vec![Duration::from_millis(2); 120];
+        works[40] = Duration::from_millis(80); // a ~5-frame stall
+        works[80] = Duration::from_millis(25); // just over one period
+        let gaps = present_gaps(60.0, &works);
+        // Catching up used to show the frames run to catch up back-to-back
+        // at hundreds of fps; shown frames now stay >= 3/4 period apart.
+        assert!(gaps.iter().all(|g| *g >= period * 3 / 4), "{gaps:?}");
+    }
+
+    #[test]
+    fn pacer_catches_up_after_a_hitch_so_no_audio_is_lost() {
+        // The frames behind a hitch are emulated (and their audio queued),
+        // not dropped: 120 frames still take 2 s of wall time, exactly as
+        // without the stall. Dropping them lost ~80 ms of sound per hitch.
+        let mut works = vec![Duration::from_millis(2); 120];
+        works[40] = Duration::from_millis(80);
+        let (_, end) = simulate(60.0, &works);
+        assert!(end.abs_diff(Duration::from_secs(2)) < Duration::from_millis(1), "{end:?}");
+    }
+
+    #[test]
+    fn pacer_follows_a_changing_refresh_rate() {
+        // Interlaced N64 fields alternate between two rates; the schedule
+        // advances by each frame's own period instead of restarting.
+        let mut p = Pacer::new();
+        let mut t = Duration::ZERO;
+        for i in 0..120 {
+            let rate = if i % 2 == 0 { 59.0 } else { 61.0 };
+            t += Duration::from_micros(500);
+            let pace = p.next_at(t, rate);
+            assert!(pace.show, "never behind");
+            t += pace.wait;
+        }
+        let want = 60.0 * (1.0 / 59.0 + 1.0 / 61.0);
+        assert!((t.as_secs_f64() - want).abs() < 1e-6, "{t:?} vs {want}");
+    }
+
+    #[test]
+    fn audio_rate_trim_steers_the_queue_to_its_target() {
+        assert_eq!(rate_trim(4_800, 4_800.0), 1.0);
+        // Overfilled: play faster; starved: slower; never past 0.5%.
+        assert!(rate_trim(6_000, 4_800.0) > 1.0);
+        assert!(rate_trim(2_000, 4_800.0) < 1.0);
+        assert_eq!(rate_trim(100_000, 4_800.0), 1.005);
+        assert_eq!(rate_trim(0, 4_800.0), 0.995);
+    }
+
+    #[test]
+    fn pacer_starts_on_the_schedule() {
+        let period = Duration::from_secs_f64(1.0 / 60.0);
+        let gaps = present_gaps(60.0, &[Duration::from_millis(1); 30]);
+        for g in gaps {
+            assert!(g.abs_diff(period) < Duration::from_micros(10), "{g:?}");
+        }
+    }
+
+    #[test]
+    fn pacer_caps_a_fast_core_at_the_refresh_rate() {
+        // Light frames never present faster than the rate, whatever the
+        // work time.
+        let period = Duration::from_secs_f64(1.0 / 60.0);
+        let works: Vec<_> = (0..200).map(|i| Duration::from_micros(500 + (i * 7919 % 12000))).collect();
+        let gaps = present_gaps(60.0, &works);
+        let total: Duration = gaps.iter().sum();
+        let fps = gaps.len() as f64 / total.as_secs_f64();
+        assert!((fps - 60.0).abs() < 0.1, "{fps}");
+        assert!(gaps.iter().all(|g| *g + Duration::from_micros(10) >= period), "{gaps:?}");
+    }
+
+    #[test]
+    fn pacer_keeps_a_slow_core_at_its_own_speed() {
+        // Frames that take longer than a period are shown as they come.
+        let works = vec![Duration::from_millis(21); 60];
+        let gaps = present_gaps(60.0, &works);
+        assert!(gaps.iter().all(|g| g.abs_diff(Duration::from_millis(21)) < Duration::from_micros(10)), "{gaps:?}");
+    }
+
+    #[test]
+    fn audio_lead_is_seeded_with_silence_only_when_low() {
+        let mut q = VecDeque::new();
+        keep_audio_lead(&mut q, 48_000);
+        assert_eq!(q.len(), 4_800);
+        assert!(q.iter().all(|s| *s == (0, 0)));
+        // A healthy backlog is left alone.
+        q.truncate(2_000);
+        keep_audio_lead(&mut q, 48_000);
+        assert_eq!(q.len(), 2_000);
+        // Under a third of the lead (a hitch drained it): topped up.
+        q.truncate(1_000);
+        q[0] = (7, 7);
+        keep_audio_lead(&mut q, 48_000);
+        assert_eq!(q.len(), 4_800);
+        assert_eq!(q[0], (7, 7), "queued samples keep playing first");
+    }
 
     /// The RGB pack must byte-match the WGC swizzle's output — the
     /// presentation layer consumes both paths identically.
@@ -1208,8 +1495,34 @@ mod tests {
         std::fs::write(dir.join("random.bin"), vec![0u8; BIOS_LEN as usize]).unwrap();
         std::fs::write(dir.join("scph5501.bin"), vec![0u8; BIOS_LEN as usize]).unwrap();
         std::fs::write(dir.join("short.bin"), vec![0u8; 128]).unwrap();
-        let found = find_bios(&dir).unwrap();
-        assert_eq!(found.file_name().unwrap(), "scph5501.bin");
+        let found = list_bios(&dir);
+        assert_eq!(found.len(), 2, "the short file is not a BIOS");
+        assert_eq!(found[0].file_name().unwrap(), "scph5501.bin");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The built-in AES-PSX BIOS is the default (and the fallback when a
+    /// chosen dump is gone); a chosen dump file wins; the selector lists
+    /// the built-in one first.
+    #[test]
+    fn builtin_bios_is_the_default_and_dumps_are_selectable() {
+        let mut cfg = settings::Emulation::default();
+        assert_eq!(resolve_bios(&cfg), Bios::Builtin);
+        assert_eq!(Bios::Builtin.bytes().unwrap().len(), BIOS_LEN as usize);
+        let dir = std::env::temp_dir().join(format!("aes_psx_pick_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dump = dir.join("scph1001.bin");
+        std::fs::write(&dump, vec![7u8; BIOS_LEN as usize]).unwrap();
+        cfg.emulators.insert(super::super::ARUANPSX_HANDLER.into(), dump.to_string_lossy().into_owned());
+        assert_eq!(resolve_bios(&cfg), Bios::File(dump.clone()));
+        let choices = bios_choices(&cfg);
+        assert_eq!(choices[0].1, BUILTIN_BIOS);
+        assert!(choices.iter().any(|(_, v)| Path::new(v) == dump), "the chosen dump is listed");
+        cfg.emulators.insert(super::super::ARUANPSX_HANDLER.into(), BUILTIN_BIOS.into());
+        assert_eq!(resolve_bios(&cfg), Bios::Builtin);
+        std::fs::remove_file(&dump).unwrap();
+        cfg.emulators.insert(super::super::ARUANPSX_HANDLER.into(), dump.to_string_lossy().into_owned());
+        assert_eq!(resolve_bios(&cfg), Bios::Builtin, "a missing dump falls back");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

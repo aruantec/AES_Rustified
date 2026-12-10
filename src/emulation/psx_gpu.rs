@@ -2644,7 +2644,7 @@ mod tests {
                 .expect("no wgpu device");
         let scale = 2u32;
         let mut r = HwRenderer::new(&device, &queue, scale, wgpu::TextureFormat::Bgra8UnormSrgb);
-        let s = Session::start(std::path::Path::new(&bios), std::path::Path::new(&game))
+        let s = Session::start(&crate::emulation::psx::Bios::File(std::path::PathBuf::from(&bios)), std::path::Path::new(&game))
             .expect("session start");
         s.set_hw_scale(scale);
         let t0 = std::time::Instant::now();

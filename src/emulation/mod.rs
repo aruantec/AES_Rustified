@@ -12,7 +12,9 @@ pub mod emu_meta;
 pub mod libretro;
 pub mod pillarbox;
 pub mod cps;
+pub mod n64;
 pub mod nes;
+pub mod gba;
 pub mod snes;
 pub mod psx;
 pub mod psx_gpu;
@@ -321,15 +323,13 @@ fn fallback_handler(key: &str) -> Option<&'static str> {
         PS4_SECTION => SHADPS4_HANDLER,
         PSX_SECTION => ARUANPSX_HANDLER,
         FBN_SECTION => ARUANCPSX_HANDLER,
-        NES_SECTION | SNES_SECTION => ARUANNEX_HANDLER,
+        NES_SECTION | SNES_SECTION | N64_SECTION | GBA_SECTION => ARUANNEX_HANDLER,
         PS2_SECTION => PCSX2_HANDLER,
         GCN_SECTION | WII_SECTION => DOLPHIN_HANDLER,
         WIIU_SECTION => CEMU_HANDLER,
         SWITCH_SECTION => EDEN_HANDLER,
         THREE_DS_SECTION
-        | N64_SECTION
         | GENESIS_SECTION
-        | GBA_SECTION
         | PSP_SECTION
         | SATURN_SECTION
         | ARCADE_SECTION => RETROARCH_HANDLER,
@@ -376,7 +376,7 @@ fn embedded_handler(key: &str) -> Option<(&'static str, &'static str)> {
     match key {
         PSX_SECTION => Some((ARUANPSX_HANDLER, "AruanPSX")),
         FBN_SECTION => Some((ARUANCPSX_HANDLER, "AruanCPSX")),
-        NES_SECTION | SNES_SECTION => Some((ARUANNEX_HANDLER, "AruanNEX")),
+        NES_SECTION | SNES_SECTION | N64_SECTION | GBA_SECTION => Some((ARUANNEX_HANDLER, "AruanNEX")),
         _ => None,
     }
 }
@@ -434,6 +434,8 @@ state_slots!(psx::Session);
 state_slots!(cps::Session);
 state_slots!(nes::Session);
 state_slots!(snes::Session);
+state_slots!(gba::Session);
+state_slots!(n64::Session);
 
 /// A running session — an external emulator process captured via
 /// WGC (Windows) or the nested compositor, or the embedded AruanPSX
@@ -445,6 +447,8 @@ pub enum Session {
     Cps(cps::Session),
     Nes(nes::Session),
     Snes(snes::Session),
+    Gba(gba::Session),
+    N64(n64::Session),
 }
 
 impl Session {
@@ -454,7 +458,9 @@ impl Session {
             Self::Psx(s) => &s.game,
             Self::Cps(s) => &s.game,
             Self::Nes(s) => &s.game,
+            Self::N64(s) => &s.game,
             Self::Snes(s) => &s.game,
+            Self::Gba(s) => &s.game,
         }
     }
 
@@ -464,7 +470,9 @@ impl Session {
             Self::Psx(s) => s.status(),
             Self::Cps(s) => s.status(),
             Self::Nes(s) => s.status(),
+            Self::N64(s) => s.status(),
             Self::Snes(s) => s.status(),
+            Self::Gba(s) => s.status(),
         }
     }
 
@@ -474,7 +482,9 @@ impl Session {
             Self::Psx(s) => s.frames(),
             Self::Cps(s) => s.frames(),
             Self::Nes(s) => s.frames(),
+            Self::N64(s) => s.frames(),
             Self::Snes(s) => s.frames(),
+            Self::Gba(s) => s.frames(),
         }
     }
 
@@ -484,7 +494,9 @@ impl Session {
             Self::Psx(s) => s.gpu_state(),
             Self::Cps(s) => s.gpu_state(),
             Self::Nes(s) => s.gpu_state(),
+            Self::N64(s) => s.gpu_state(),
             Self::Snes(s) => s.gpu_state(),
+            Self::Gba(s) => s.gpu_state(),
         }
     }
 
@@ -494,7 +506,9 @@ impl Session {
             Self::Psx(s) => s.render(),
             Self::Cps(s) => s.render(),
             Self::Nes(s) => s.render(),
+            Self::N64(s) => s.render(),
             Self::Snes(s) => s.render(),
+            Self::Gba(s) => s.render(),
         }
     }
 
@@ -504,7 +518,9 @@ impl Session {
             Self::Psx(s) => s.stop(),
             Self::Cps(s) => s.stop(),
             Self::Nes(s) => s.stop(),
+            Self::N64(s) => s.stop(),
             Self::Snes(s) => s.stop(),
+            Self::Gba(s) => s.stop(),
         }
     }
 
@@ -514,7 +530,9 @@ impl Session {
             Self::Psx(s) => s.set_paused(on),
             Self::Cps(s) => s.set_paused(on),
             Self::Nes(s) => s.set_paused(on),
+            Self::N64(s) => s.set_paused(on),
             Self::Snes(s) => s.set_paused(on),
+            Self::Gba(s) => s.set_paused(on),
         }
     }
 
@@ -524,7 +542,9 @@ impl Session {
             Self::Psx(s) => s.is_paused(),
             Self::Cps(s) => s.is_paused(),
             Self::Nes(s) => s.is_paused(),
+            Self::N64(s) => s.is_paused(),
             Self::Snes(s) => s.is_paused(),
+            Self::Gba(s) => s.is_paused(),
         }
     }
 
@@ -534,7 +554,26 @@ impl Session {
     pub fn embedded(&self) -> bool {
         match self {
             Self::External(s) => s.embedded(),
-            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) => true,
+            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::N64(_) => true,
+        }
+    }
+
+    /// The embedded core refused the game on its worker (N64 loads
+    /// there so the viewport opens at once) — see `EmuView::load_failed`.
+    pub fn load_error(&self) -> Option<String> {
+        match self {
+            Self::N64(s) => s.load_error(),
+            _ => None,
+        }
+    }
+
+    /// Past the point where the launch could still fall back to
+    /// RetroArch: the core has the game (always, for cores that load on
+    /// the launch thread).
+    fn game_loaded(&self) -> bool {
+        match self {
+            Self::N64(s) => s.loaded(),
+            _ => true,
         }
     }
 
@@ -544,7 +583,9 @@ impl Session {
             Self::Psx(s) => s.finished(),
             Self::Cps(s) => s.finished(),
             Self::Nes(s) => s.finished(),
+            Self::N64(s) => s.finished(),
             Self::Snes(s) => s.finished(),
+            Self::Gba(s) => s.finished(),
         }
     }
 
@@ -553,7 +594,7 @@ impl Session {
     pub fn external(&self) -> Option<&xenia::Session> {
         match self {
             Self::External(s) => Some(s),
-            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) => None,
+            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::N64(_) => None,
         }
     }
 
@@ -564,7 +605,9 @@ impl Session {
             Self::Psx(s) => Some(s),
             Self::Cps(s) => Some(s),
             Self::Nes(s) => Some(s),
+            Self::N64(s) => Some(s),
             Self::Snes(s) => Some(s),
+            Self::Gba(s) => Some(s),
             Self::External(_) => None,
         }
     }
@@ -573,6 +616,15 @@ impl Session {
     pub fn cps(&self) -> Option<&cps::Session> {
         match self {
             Self::Cps(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// The embedded-N64 session — its internal-resolution and VI-filter
+    /// menus.
+    pub fn n64(&self) -> Option<&n64::Session> {
+        match self {
+            Self::N64(s) => Some(s),
             _ => None,
         }
     }
@@ -591,7 +643,7 @@ impl Session {
     pub fn send_activation(&self) -> usize {
         match self {
             Self::External(s) => s.send_activation(),
-            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) => 0,
+            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::N64(_) => 0,
         }
     }
 }
@@ -992,6 +1044,9 @@ pub struct EmuView {
     /// of every frame. A single-slot cache thrashed between expanded
     /// RetroArch cards (each frame: key mismatch → filesystem scan).
     cores_hint: HashMap<String, (std::time::Instant, Vec<libretro::CoreInfo>)>,
+    /// The PSX BIOS selector's choices (label, value), rescanned every
+    /// ~1.5 s — folder scans per frame would stall the settings card.
+    bios_hint: Option<(std::time::Instant, Vec<(String, String)>)>,
     /// The ROM metadata editor overlay (EmulationMetadataOverlay).
     pub editor: rom_editor::RomEditor,
     /// Xenia per-game Patches overlay (XeniaPatchesOverlay).
@@ -1225,6 +1280,7 @@ impl EmuView {
             dl_msg: HashMap::new(),
             installed_hint: HashMap::new(),
             cores_hint: HashMap::new(),
+            bios_hint: None,
             editor: rom_editor::RomEditor::new(),
             patches: xenia_overlay::PatchesOverlay::new(),
             cfg_ov: xenia_overlay::ConfigOverlay::new(),
@@ -1406,7 +1462,7 @@ impl EmuView {
     /// has no window to tunnel into (its pad reads egui key state
     /// directly), so the flag only ever clears there.
     pub fn toggle_input_tunnel(&mut self) {
-        if matches!(self.session, Some(Session::Psx(_) | Session::Cps(_) | Session::Nes(_) | Session::Snes(_))) {
+        if matches!(self.session, Some(Session::Psx(_) | Session::Cps(_) | Session::Nes(_) | Session::Snes(_) | Session::Gba(_) | Session::N64(_))) {
             self.input_tun = false;
             return;
         }
@@ -1716,6 +1772,17 @@ impl EmuView {
         self.launch_with(cfg, game, handler);
     }
 
+    /// An embedded core refused the game on its worker after the session
+    /// was already up: unpinned, the launch goes on to RetroArch (what
+    /// the core can't run is RetroArch's); pinned, the core's error shows.
+    fn load_failed(&mut self, cfg: &settings::Emulation, e: String) {
+        xenia::session_log(&format!("launch failed: {e}"));
+        match self.embedded_fallback.take() {
+            Some(game) => self.launch_with(cfg, &game, Some(RETROARCH_HANDLER.to_string())),
+            None => self.notice = Some(e),
+        }
+    }
+
     /// `launch` with an explicit handler — the AruanCPSX→RetroArch
     /// fallback relaunches through here.
     fn launch_with(&mut self, cfg: &settings::Emulation, game: &Path, handler: Option<String>) {
@@ -1732,6 +1799,8 @@ impl EmuView {
             let nes = handler.as_deref() == Some(ARUANNEX_HANDLER);
             // One handler, two consoles: the section picks the core.
             let snes = nes && self.loaded_key.as_deref() == Some(SNES_SECTION);
+            let n64 = nes && self.loaded_key.as_deref() == Some(N64_SECTION);
+            let gba = nes && self.loaded_key.as_deref() == Some(GBA_SECTION);
             let pinned = self
                 .loaded_key
                 .as_deref()
@@ -1742,7 +1811,11 @@ impl EmuView {
             let (tx, rx) = mpsc::channel();
             let g = game.to_path_buf();
             std::thread::spawn(move || {
-                let s = if snes {
+                let s = if n64 {
+                    n64::Session::start(&g).map(Session::N64)
+                } else if gba {
+                    gba::Session::start(&g).map(Session::Gba)
+                } else if snes {
                     snes::Session::start(&g).map(Session::Snes)
                 } else if nes {
                     nes::Session::start(&g).map(Session::Nes)
@@ -1752,24 +1825,19 @@ impl EmuView {
                 let _ = tx.send(s);
             });
             self.launch_rx = Some(rx);
-            self.notice = Some(if nes { "Preparing AruanNEX…" } else { "Preparing AruanCPSX…" }.into());
+            // The N64 session returns at once (its worker loads the
+            // ROM): no launch text flashing over the carousel.
+            self.notice = (!n64).then(|| if nes { "Preparing AruanNEX…" } else { "Preparing AruanCPSX…" }.into());
             return;
         }
         // Embedded AruanPSX — the core runs in-process: no exe to
         // resolve, no window to hide or capture. The BIOS dump is
         // the only external dependency.
         if handler.as_deref() == Some(ARUANPSX_HANDLER) {
-            let Some(bios) = psx::resolve_bios(cfg) else {
-                let dir = psx::bios_dir()
-                    .map(|d| d.display().to_string())
-                    .unwrap_or_else(|| "Emulators/PSX/AruanPSX/bios".into());
-                self.notice = Some(format!(
-                    "No PSX BIOS — drop a 512 KiB scph*.bin into {dir} or set a path on the AruanPSX row"
-                ));
-                xenia::session_log("launch aborted: no PSX BIOS");
-                let _ = std::fs::create_dir_all(&dir);
-                return;
-            };
+            let bios = psx::resolve_bios(cfg);
+            if let Some(dir) = psx::bios_dir() {
+                let _ = std::fs::create_dir_all(dir);
+            }
             let (tx, rx) = mpsc::channel();
             let g = game.to_path_buf();
             std::thread::spawn(move || {
@@ -2050,7 +2118,11 @@ pub fn view(
     if let Some(rx) = &emu.launch_rx {
         match rx.try_recv() {
             Ok(Ok(s)) => {
-                emu.embedded_fallback = None;
+                // A core that loads on its own worker can still refuse
+                // the game: the fallback stays armed until it has it.
+                if s.game_loaded() {
+                    emu.embedded_fallback = None;
+                }
                 // ReloadArcadeLockedPillarboxCropFromMetadata — the
                 // per-ROM locked crop wins over auto-detection.
                 emu.fx.pillar_lock = crate::emulation::emu_meta::locked_crop(s.game());
@@ -2070,6 +2142,13 @@ pub fn view(
                     px.set_tex_filter(emu.render.tex_filter);
                     px.set_true_color(emu.render.true_color);
                     px.set_pgxp(emu.render.pgxp);
+                }
+                // Embedded-N64 picture options — the persisted N64
+                // section's internal scale and VI filters (CPU path, no
+                // wgpu requirement).
+                if let Session::N64(ns) = &s {
+                    ns.set_upscale(emu.render.n64_upscale as u32);
+                    ns.set_vi_filters(emu.render.vi_filters);
                 }
                 emu.session = Some(s);
                 emu.launch_rx = None;
@@ -2135,7 +2214,11 @@ pub fn view(
     // captured frame stays mounted so the presentation layer can fade
     // out over the carousel instead of snapping away (Lacrima's
     // CapturePresentationOpacity DoubleTransition).
+    if emu.launch_rx.is_none() && emu.session.as_ref().is_some_and(|s| s.game_loaded()) {
+        emu.embedded_fallback = None;
+    }
     if emu.session.as_mut().is_some_and(|s| s.finished()) {
+        let load_error = emu.session.as_ref().and_then(Session::load_error);
         // A hw-mode PSX session never fed the CPU mirror during
         // scaled play — the stale frame under it (e.g. the BIOS
         // logo) must not flash back in during the fade-out.
@@ -2156,6 +2239,8 @@ pub fn view(
         // fires only once the replaced session is fully reaped.
         if let Some(game) = emu.pending_launch.take() {
             emu.launch(cfg, &game);
+        } else if let Some(e) = load_error {
+            emu.load_failed(cfg, e);
         }
     }
 
@@ -2402,10 +2487,26 @@ pub fn view(
             &mut emu.tun_sent,
             &mut emu.pad_note,
         );
+    } else if let Some(Session::N64(ns)) = emu.session.as_mut() {
+        n64_pad_input(
+            ui,
+            ns,
+            interactive && cap_a > 0.5,
+            &mut emu.tun_sent,
+            &mut emu.pad_note,
+        );
     } else if let Some(Session::Snes(ss)) = emu.session.as_mut() {
         snes_pad_input(
             ui,
             ss,
+            interactive && cap_a > 0.5,
+            &mut emu.tun_sent,
+            &mut emu.pad_note,
+        );
+    } else if let Some(Session::Gba(gs)) = emu.session.as_mut() {
+        gba_pad_input(
+            ui,
+            gs,
             interactive && cap_a > 0.5,
             &mut emu.tun_sent,
             &mut emu.pad_note,
@@ -2514,6 +2615,53 @@ pub fn view(
                     ] {
                         if ui.selectable_label(cs.rotation() == v, label).clicked() {
                             cs.set_rotation(v);
+                            ui.close();
+                        }
+                    }
+                });
+            }
+            // Embedded N64 — the core draws a sharper copy of each frame
+            // for the screen (the game's own framebuffer stays native),
+            // and the VI's soft filters can be switched off.
+            if emu.session.as_ref().and_then(Session::n64).is_some() {
+                let now = emu.session.as_ref().and_then(Session::n64).map_or(1, |ns| ns.active_upscale());
+                let auto_label = format!("Auto (now {now}x)");
+                ui.menu_button("Internal Resolution", |ui| {
+                    for (v, label) in [
+                        (0u8, auto_label.as_str()),
+                        (1, "1x — Native"),
+                        (2, "2x"),
+                        (3, "3x"),
+                        (4, "4x"),
+                    ] {
+                        if ui
+                            .selectable_label(emu.render.n64_upscale == v, label)
+                            .clicked()
+                        {
+                            if emu.render.n64_upscale != v {
+                                emu.render.n64_upscale = v;
+                                emu.render_dirty = true;
+                            }
+                            if let Some(ns) = emu.session.as_ref().and_then(Session::n64) {
+                                ns.set_upscale(v as u32);
+                            }
+                            ui.close();
+                        }
+                    }
+                });
+                ui.menu_button("VI Filters", |ui| {
+                    for (v, label) in [(true, "On (console picture)"), (false, "Off (sharper)")] {
+                        if ui
+                            .selectable_label(emu.render.vi_filters == v, label)
+                            .clicked()
+                        {
+                            if emu.render.vi_filters != v {
+                                emu.render.vi_filters = v;
+                                emu.render_dirty = true;
+                            }
+                            if let Some(ns) = emu.session.as_ref().and_then(Session::n64) {
+                                ns.set_vi_filters(v);
+                            }
                             ui.close();
                         }
                     }
@@ -3978,6 +4126,98 @@ fn snes_pad_input(
     session.set_pad_bits(bits);
     session.set_turbo(turbo);
     consume_pad_keys(ui);
+}
+
+/// The embedded GBA's pad: the shared keyboard/gamepad map (X / Z = A /
+/// B, Q / W = L / R, Enter / Backspace = Start / Select), F9 for a debug
+/// dump and Ctrl+R for a power cycle.
+fn gba_pad_input(
+    ui: &egui::Ui,
+    session: &mut gba::Session,
+    active: bool,
+    sent: &mut u32,
+    note: &mut Option<(String, std::time::Instant)>,
+) {
+    if let Some(n) = session.gamepad.pump() {
+        *note = Some((n, std::time::Instant::now()));
+    }
+    let pad_bits = session.gamepad.bits();
+    if !active {
+        session.set_pad_bits(0);
+        session.set_turbo(false);
+        return;
+    }
+    let (bits, turbo) = pad_keys(ui);
+    if ui.input(|i| i.key_pressed(egui::Key::F9)) {
+        session.request_dump();
+        *note = Some(("Saving debug dump…".to_string(), std::time::Instant::now()));
+    }
+    if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::R)) {
+        session.request_reset();
+        *note = Some(("Reset".to_string(), std::time::Instant::now()));
+    }
+    state_keys(ui, &*session, note);
+    let bits = bits | pad_bits;
+    *sent += bits.count_ones();
+    session.set_pad_bits(bits);
+    session.set_turbo(turbo);
+    consume_pad_keys(ui);
+}
+
+/// The embedded N64's pad: arrows / the left stick steer the analog
+/// stick, I J K L / the right stick are the C buttons, the rest follows
+/// `n64::pad_from`; F9 = debug dump, Ctrl+R = the console's reset button.
+fn n64_pad_input(
+    ui: &egui::Ui,
+    session: &mut n64::Session,
+    active: bool,
+    sent: &mut u32,
+    note: &mut Option<(String, std::time::Instant)>,
+) {
+    use aruannex::n64::button as nb;
+    if let Some(n) = session.gamepad.pump() {
+        *note = Some((n, std::time::Instant::now()));
+    }
+    if !active {
+        session.set_pad(aruannex::n64::Pad::default());
+        session.set_turbo(false);
+        return;
+    }
+    let (keys, turbo) = pad_keys(ui);
+    let keys_c = ui.input(|i| {
+        let mut c = 0u16;
+        for (k, m) in [
+            (egui::Key::I, nb::C_UP),
+            (egui::Key::K, nb::C_DOWN),
+            (egui::Key::J, nb::C_LEFT),
+            (egui::Key::L, nb::C_RIGHT),
+        ] {
+            if i.keys_down.contains(&k) {
+                c |= m;
+            }
+        }
+        c
+    });
+    if ui.input(|i| i.key_pressed(egui::Key::F9)) {
+        session.request_dump();
+        *note = Some(("Saving debug dump…".to_string(), std::time::Instant::now()));
+    }
+    if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::R)) {
+        session.request_reset();
+        *note = Some(("Reset".to_string(), std::time::Instant::now()));
+    }
+    state_keys(ui, &*session, note);
+    let (left, right) = session.gamepad.sticks();
+    let pad = n64::pad_from(&n64::HostInput { keys, keys_c, pad: session.gamepad.digital(), left, right });
+    *sent += pad.buttons.count_ones();
+    session.set_pad(pad);
+    session.set_turbo(turbo);
+    consume_pad_keys(ui);
+    ui.ctx().input_mut(|i| {
+        for k in [egui::Key::I, egui::Key::J, egui::Key::K, egui::Key::L] {
+            i.consume_key(egui::Modifiers::NONE, k);
+        }
+    });
 }
 
 /// The input tunnel — the emulator window is parked invisible and
@@ -6076,24 +6316,75 @@ pub fn settings_tab(
                     // RetroArch fallback instead of a path box.
                     let firmware = ehandler == ARUANPSX_HANDLER;
                     if firmware {
-                        let entry = cfg.emulators.entry(ehandler.to_string()).or_default();
-                        crate::settings_text_box(
-                            &mut cui,
-                            &painter,
+                        // BIOS selector: the built-in AES-PSX (default) and
+                        // every dump found in the BIOS folders.
+                        if emu.bios_hint.as_ref().map_or(true, |(at, _)| at.elapsed() > std::time::Duration::from_millis(1500)) {
+                            emu.bios_hint = Some((std::time::Instant::now(), psx::bios_choices(cfg)));
+                        }
+                        let choices = emu.bios_hint.as_ref().map(|(_, c)| c.clone()).unwrap_or_default();
+                        let current = match psx::resolve_bios(cfg) {
+                            psx::Bios::Builtin => psx::BUILTIN_BIOS.to_string(),
+                            psx::Bios::File(p) => p.to_string_lossy().into_owned(),
+                        };
+                        let label = choices
+                            .iter()
+                            .find(|(_, v)| v.eq_ignore_ascii_case(&current))
+                            .map(|(l, _)| l.clone())
+                            .unwrap_or_else(|| aruanbx::psx::NAME.to_string());
+                        let mut bui = cui.new_child(UiBuilder::new().max_rect(ebox).layout(Layout::left_to_right(Align::Center)));
+                        bui.set_opacity(t);
+                        let response = bui.interact(ebox, bui.scope_id().with("psx-bios-select"), Sense::click());
+                        let popup_id = egui::Popup::default_response_id(&response);
+                        let open = egui::Popup::is_id_open(bui.ctx(), popup_id);
+                        egui::Popup::menu(&response).width(ebox.width()).show(|ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            egui::ScrollArea::vertical().max_height(180.0 * s).show(ui, |ui| {
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                for (l, v) in &choices {
+                                    if ui
+                                        .selectable_label(v.eq_ignore_ascii_case(&current), RichText::new(l).font(font14.clone()))
+                                        .on_hover_text(v.as_str())
+                                        .clicked()
+                                    {
+                                        cfg.emulators.insert(ehandler.to_string(), v.clone());
+                                        emu.settings_dirty = true;
+                                    }
+                                }
+                            });
+                        });
+                        let fill = if response.hovered() || open { Color32::from_rgb(0x34, 0x34, 0x34) } else { Color32::from_rgb(0x2B, 0x2B, 0x2B) };
+                        painter.rect_filled(ebox, CornerRadius::same(4), fill.gamma_multiply(0.55 * t));
+                        painter.rect_stroke(
                             ebox,
-                            entry,
-                            Some("PSX BIOS (scph*.bin) — or drop it in Emulators/PSX/AruanPSX/bios"),
+                            CornerRadius::same(4),
+                            Stroke::new(1.0, Color32::from_gray(if response.hovered() { 125 } else { 85 }).gamma_multiply(t)),
+                            egui::StrokeKind::Inside,
+                        );
+                        let text_rect = ebox.shrink2(Vec2::new(10.0 * s, 0.0));
+                        painter.with_clip_rect(text_rect).text(
+                            Pos2::new(text_rect.min.x, ebox.center().y),
+                            Align2::LEFT_CENTER,
+                            format!("BIOS: {label}"),
                             font14.clone(),
-                            Some(Color32::from_rgb(0x2B, 0x2B, 0x2B).gamma_multiply(0.4)),
-                            Color32::from_gray(105),
-                            t,
-                            s,
+                            Color32::from_gray(225).gamma_multiply(t),
+                        );
+                        painter.text(
+                            Pos2::new(ebox.max.x - 10.0 * s, ebox.center().y),
+                            Align2::RIGHT_CENTER,
+                            "▾",
+                            font14.clone(),
+                            Color32::from_gray(170).gamma_multiply(t),
                         );
                     } else {
                         painter.with_clip_rect(ebox).text(
                             Pos2::new(ebox.min.x, ebox.center().y),
                             Align2::LEFT_CENTER,
-                            if ehandler == ARUANNEX_HANDLER && key == SNES_SECTION {
+                            if ehandler == ARUANNEX_HANDLER && key == N64_SECTION {
+                                "Runs N64 games in-process. As the unpinned default, games it can't run launch through RetroArch."
+                            } else if ehandler == ARUANNEX_HANDLER && key == GBA_SECTION {
+                                "Runs GBA games in-process, no BIOS needed. As the unpinned default, games it can't run launch through RetroArch."
+                            } else if ehandler == ARUANNEX_HANDLER && key == SNES_SECTION {
                                 "Runs SNES games in-process. As the unpinned default, coprocessor carts it can't run yet launch through RetroArch."
                             } else if ehandler == ARUANNEX_HANDLER {
                                 "Runs NES games in-process. As the unpinned default, games it can't run launch through RetroArch."
@@ -7533,6 +7824,91 @@ mod tests {
         let res = emu.launch_rx.take().expect("worker started").recv().unwrap();
         assert!(res.is_err(), "a non-SNES file must be refused (→ RetroArch)");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// GBA defaults to AruanNEX too (the section picks the GBA core, which
+    /// needs no BIOS dump); unpinned, a file it refuses falls back to
+    /// RetroArch.
+    #[test]
+    fn gba_defaults_to_embedded_nex_with_retroarch_fallback() {
+        assert_eq!(fallback_handler(GBA_SECTION), Some(ARUANNEX_HANDLER));
+        assert_eq!(embedded_handler(GBA_SECTION).map(|e| e.0), Some(ARUANNEX_HANDLER));
+        assert_eq!(card_body_h(GBA_SECTION), 228.0 + 104.0);
+        let dir = std::env::temp_dir().join(format!("aes_gba_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let game = dir.join("notgba.gba");
+        std::fs::write(&game, b"not an image").unwrap();
+        let cfg = settings::Emulation::default();
+        let mut emu = EmuView::new();
+        emu.loaded_key = Some(GBA_SECTION.to_string());
+        assert_eq!(emu.active_handler(&cfg).as_deref(), Some(ARUANNEX_HANDLER));
+        emu.launch(&cfg, &game);
+        assert_eq!(emu.embedded_fallback.as_deref(), Some(game.as_path()));
+        let res = emu.launch_rx.take().expect("worker started").recv().unwrap();
+        assert!(res.is_err(), "a non-GBA file must be refused (→ RetroArch)");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// N64 defaults to AruanNEX too (the section picks the N64 core);
+    /// unpinned, a ROM it refuses falls back to RetroArch. The session
+    /// comes back at once — the viewport opens while the worker reads
+    /// the ROM — and the refusal arrives from the worker afterwards.
+    #[test]
+    fn n64_defaults_to_embedded_nex_with_retroarch_fallback() {
+        assert_eq!(fallback_handler(N64_SECTION), Some(ARUANNEX_HANDLER));
+        assert_eq!(embedded_handler(N64_SECTION).map(|e| e.0), Some(ARUANNEX_HANDLER));
+        assert_eq!(card_body_h(N64_SECTION), 228.0 + 104.0);
+        let dir = std::env::temp_dir().join(format!("aes_n64_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let game = dir.join("notn64.z64");
+        std::fs::write(&game, b"not an image").unwrap();
+        let cfg = settings::Emulation::default();
+        let mut emu = EmuView::new();
+        emu.loaded_key = Some(N64_SECTION.to_string());
+        assert_eq!(emu.active_handler(&cfg).as_deref(), Some(ARUANNEX_HANDLER));
+        emu.launch(&cfg, &game);
+        assert_eq!(emu.embedded_fallback.as_deref(), Some(game.as_path()));
+        assert_eq!(emu.notice, None, "no launch text over the carousel");
+        let mut s = emu
+            .launch_rx
+            .take()
+            .expect("worker started")
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap()
+            .expect("the session starts before the ROM is read");
+        assert!(!s.game_loaded(), "the fallback stays armed while the worker loads");
+        let t = std::time::Instant::now();
+        while !s.finished() {
+            assert!(t.elapsed() < std::time::Duration::from_secs(10));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let e = s.load_error().expect("a non-N64 file must be refused (→ RetroArch)");
+        // Resolve "no RetroArch installed" so the fallback can't spawn a
+        // real one on a machine that has it.
+        emu.setup_exe_key = format!("{RETROARCH_HANDLER}|");
+        emu.setup_exe = None;
+        emu.load_failed(&cfg, e);
+        assert_eq!(emu.embedded_fallback, None, "the fallback fired");
+        assert!(
+            emu.notice.as_deref().is_some_and(|n| n.contains("RetroArch")),
+            "the launch went on to RetroArch: {:?}",
+            emu.notice
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The embedded N64 session is in-process like the other embedded
+    /// cores: no input tunnel, savestate slots exposed.
+    #[test]
+    fn embedded_n64_session_is_in_process_with_states() {
+        let mut emu = EmuView::new();
+        emu.session = Some(Session::N64(n64::Session::dummy(PathBuf::from("sm64.z64"))));
+        let s = emu.session.as_ref().unwrap();
+        assert!(s.embedded());
+        assert!(s.external().is_none());
+        assert!(s.states().is_some());
+        emu.toggle_input_tunnel();
+        assert!(!emu.input_tun);
     }
 
     /// The embedded NES session behaves like the other embedded cores for

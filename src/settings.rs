@@ -599,6 +599,15 @@ pub struct RenderOpts {
     /// Sub-pixel vertex positions on the host-GPU prim stream —
     /// PGXP-style wobble fix (the "Geometry Precision" context menu).
     pub pgxp: bool,
+    /// N64 video-interface filters (anti-alias, divot, de-dither): on =
+    /// the console's own soft picture, off = crisper (the N64 "VI
+    /// Filters" context menu).
+    pub vi_filters: bool,
+    /// N64 internal resolution: 0 = Auto (the highest scale the load
+    /// allows — the default), 1..=4 fixed (the N64 "Internal
+    /// Resolution" context menu). Separate from `internal_scale`, which
+    /// is the PSX host-GPU scale.
+    pub n64_upscale: u8,
 }
 
 impl Default for RenderOpts {
@@ -623,6 +632,8 @@ impl Default for RenderOpts {
             // quantization only exists for native fidelity.
             true_color: true,
             pgxp: false,
+            vi_filters: true,
+            n64_upscale: 0,
         }
     }
 }
@@ -867,6 +878,19 @@ pub fn save(settings: &Settings) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// N64 internal resolution defaults to Auto — for fresh settings
+    /// and for files written before the option existed — and stays
+    /// separate from the PSX scale.
+    #[test]
+    fn n64_upscale_defaults_to_auto() {
+        let d = RenderOpts::default();
+        assert_eq!(d.n64_upscale, 0);
+        assert_eq!(d.internal_scale, 1);
+        let old: RenderOpts = serde_json::from_str(r#"{"InternalScale": 4}"#).unwrap();
+        assert_eq!(old.n64_upscale, 0);
+        assert_eq!(old.internal_scale, 4);
+    }
 
     /// Clean (JINC2 for 3D, sharp bilinear for text/sprites) is the
     /// default filter — for fresh settings, and for legacy bool files
