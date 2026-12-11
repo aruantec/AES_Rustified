@@ -24,6 +24,13 @@ use crate::settings;
 // Per-ROM sidecar cache (EmulationCoverCacheHelper)
 // ------------------------------------------------------------------
 fn cache_dir() -> PathBuf {
+    // Tests never touch the real data root — every sidecar they write
+    // lands in a per-process temp dir.
+    #[cfg(test)]
+    {
+        return std::env::temp_dir().join(format!("aes_test_emu_cache_{}", std::process::id()));
+    }
+    #[allow(unreachable_code)]
     settings::data_root()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("Cache")
@@ -101,6 +108,7 @@ fn db_json(name: &str) -> String {
         "psp_redump.json" => {
             include_bytes!(concat!(env!("OUT_DIR"), "/db/psp_redump.json.gz"))
         }
+        "serials.json" => include_bytes!(concat!(env!("OUT_DIR"), "/db/serials.json.gz")),
         _ => include_bytes!(concat!(env!("OUT_DIR"), "/db/genesis.json.gz")),
     };
     let mut s = String::new();
@@ -151,6 +159,9 @@ pub struct RomInfo {
     pub title: Option<String>,
     /// Freshly downloaded cover sidecar.
     pub cover: Option<PathBuf>,
+    /// The sidecar's bytes changed under an already-shown cover (an
+    /// old auto cover was re-fetched) — the card texture must reload.
+    pub cover_replaced: bool,
 }
 
 fn be32(b: &[u8], off: usize) -> Option<u32> {
@@ -2590,13 +2601,54 @@ fn n3ds_smdh_title(smdh: &[u8]) -> Option<String> {
     // The SMDH title array starts at 0x08; entry 1 is English and its
     // 0x80-byte short description is UTF-16LE.
     let off = 0x08 + N3DS_SMDH_TITLE_ENTRY_SIZE;
-    let bytes = smdh.get(off..off + N3DS_SMDH_SHORT_DESCRIPTION_SIZE)?;
-    let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .collect();
-    let raw = String::from_utf16_lossy(&units);
-    n3ds_clean_title(raw.trim_end_matches(['\0', ' ', '\n', '\r', '\t']))
+    let utf16 = |bytes: &[u8]| -> String {
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .take_while(|&u| u != 0)
+            .collect();
+        String::from_utf16_lossy(&units)
+    };
+    let short = utf16(smdh.get(off..off + N3DS_SMDH_SHORT_DESCRIPTION_SIZE)?);
+    let long = smdh
+        .get(off + N3DS_SMDH_SHORT_DESCRIPTION_SIZE..off + N3DS_SMDH_SHORT_DESCRIPTION_SIZE + 0x100)
+        .map(utf16)
+        .unwrap_or_default();
+    n3ds_pick_title(&short, &long)
+}
+
+/// The SMDH short title is often only the series name ("The Legend of
+/// Zelda" for A Link Between Worlds, "KINGDOM HEARTS 3D") — that
+/// ambiguous title then names the card and poisons the cover search.
+/// The long title carries the subtitle on its own line(s); it wins
+/// whenever it extends the short one. Lines join with ": " ("The
+/// Legend of Zelda: A Link Between Worlds"), or a space before a
+/// bracketed part ("KINGDOM HEARTS 3D [Dream Drop Distance]").
+fn n3ds_pick_title(short: &str, long: &str) -> Option<String> {
+    let short = n3ds_clean_title(short.trim_end_matches(['\0', ' ', '\n', '\r', '\t']));
+    let mut joined = String::new();
+    for line in long.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if !joined.is_empty() {
+            let bracket = line.starts_with(['[', '(']);
+            let sep_done = joined.ends_with([':', '-', '~']);
+            joined.push_str(if bracket || sep_done { " " } else { ": " });
+        }
+        joined.push_str(line);
+    }
+    let long = n3ds_clean_title(&joined);
+    let squash = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    match (short, long) {
+        (Some(s), Some(l)) => {
+            let (ss, ls) = (squash(&s), squash(&l));
+            (ls.len() > ss.len() && ls.contains(&ss)).then_some(l).or(Some(s))
+        }
+        (s, l) => s.or(l),
+    }
 }
 
 fn n3ds_media_unit(header: &[u8]) -> u64 {
@@ -2787,6 +2839,55 @@ fn three_ds_read(path: &Path) -> (Option<String>, Option<String>) {
     (None, None)
 }
 
+/// The NCCH product code ("CTR-P-BZLE") of a 3DS dump — the exact
+/// identity the No-Intro dats carry as `serial`. NCSD/CCI read the
+/// first partition's NCCH header, a bare NCCH/CXI its own, a CIA the
+/// first content's (plaintext in decrypted CIAs). The header itself
+/// is never encrypted in NCSD/NCCH, so encrypted dumps resolve too.
+fn n3ds_product_code(path: &Path) -> Option<String> {
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut header = [0u8; 0x200];
+    n3ds_read_at(&mut f, 0, &mut header)?;
+    let ncch_off = if n3ds_tag(&header, 0x100, b"NCSD") {
+        u64::from(le32(&header, 0x120)?).checked_mul(n3ds_media_unit(&header))?
+    } else if n3ds_tag(&header, 0x100, b"NCCH") {
+        0
+    } else if le32(&header, 0)? as usize == N3DS_CIA_HEADER_SIZE {
+        // Header, cert chain, ticket and TMD (each 64-aligned), then
+        // the first content.
+        let align64 = |v: u64| -> Option<u64> { Some(v.checked_add(63)? & !63) };
+        align64(N3DS_CIA_HEADER_SIZE as u64)?
+            .checked_add(align64(u64::from(le32(&header, 0x08)?))?)?
+            .checked_add(align64(u64::from(le32(&header, 0x0C)?))?)?
+            .checked_add(align64(u64::from(le32(&header, 0x10)?))?)?
+    } else {
+        return None;
+    };
+    let mut ncch = [0u8; 0x200];
+    if ncch_off != 0 {
+        n3ds_read_at(&mut f, ncch_off, &mut ncch)?;
+    } else {
+        ncch = header;
+    }
+    if !n3ds_tag(&ncch, 0x100, b"NCCH") {
+        return None;
+    }
+    n3ds_product_code_in(&ncch)
+}
+
+/// Product code field of an NCCH header (0x150, 16 bytes ASCII).
+fn n3ds_product_code_in(ncch: &[u8]) -> Option<String> {
+    let raw = ncch.get(0x150..0x160)?;
+    let code: String = raw
+        .iter()
+        .take_while(|&&b| b != 0)
+        .map(|&b| b as char)
+        .collect();
+    let code = code.trim();
+    (looks_like_3ds_product_code(code) && code.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        .then(|| code.to_ascii_uppercase())
+}
+
 /// Lacrima's `LooksLike3dsProductCode` — CTR/KTR/TWL product codes
 /// cached as titles by older scans must never survive as the display
 /// title; they're re-inspected and replaced.
@@ -2813,13 +2914,16 @@ fn three_ds_title(path: &Path) -> Option<String> {
         }
     }
     if let Some(t) = &title {
-        if !doc.user_edited
-            && (doc.title.trim().is_empty() || looks_like_3ds_product_code(&doc.title))
-            && doc.title.trim() != t.trim()
-        {
+        // An auto title (never user-edited) follows the reader — the
+        // long SMDH title replaces an older short one.
+        if !doc.user_edited && doc.title.trim() != t.trim() {
             doc.title = t.clone();
             dirty = true;
         }
+    }
+    if doc.title_rev < TITLE_REV {
+        doc.title_rev = TITLE_REV;
+        dirty = true;
     }
     if dirty {
         let _ = save_meta(path, &doc);
@@ -3497,9 +3601,9 @@ fn title_variants(title: &str) -> Vec<String> {
 fn libretro_index(
     agent: &ureq::Agent,
     section_key: &str,
-) -> Option<std::sync::Arc<HashSet<String>>> {
+) -> Option<std::sync::Arc<LrIndex>> {
     use std::sync::{Arc, Mutex, OnceLock};
-    static IDX: OnceLock<Mutex<HashMap<String, Option<Arc<HashSet<String>>>>>> = OnceLock::new();
+    static IDX: OnceLock<Mutex<HashMap<String, Option<Arc<LrIndex>>>>> = OnceLock::new();
     let map = IDX.get_or_init(|| Mutex::new(HashMap::new()));
     let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(v) = map.get(section_key) {
@@ -3517,7 +3621,7 @@ fn index_cache_path(section_key: &str) -> PathBuf {
 fn load_libretro_index(
     agent: &ureq::Agent,
     section_key: &str,
-) -> Option<std::sync::Arc<HashSet<String>>> {
+) -> Option<std::sync::Arc<LrIndex>> {
     // Disk cache — fresh <7d wins; a stale cache is still better than
     // none when the API is down/rate-limited.
     let cache = index_cache_path(section_key);
@@ -3535,9 +3639,7 @@ fn load_libretro_index(
                 .and_then(|t| t.elapsed().ok())
                 .is_some_and(|e| e.as_secs() < 7 * 24 * 3600);
             if fresh {
-                return Some(std::sync::Arc::new(
-                    names.iter().map(|n| n.to_lowercase()).collect(),
-                ));
+                return Some(std::sync::Arc::new(LrIndex::new(&names)));
             }
             stale = Some(names);
         }
@@ -3550,7 +3652,7 @@ fn load_libretro_index(
             let _ = std::fs::create_dir_all(d);
         }
         let _ = std::fs::write(&cache, names.join("\n"));
-        std::sync::Arc::new(names.iter().map(|n| n.to_lowercase()).collect())
+        std::sync::Arc::new(LrIndex::new(&names))
     })
 }
 
@@ -3592,29 +3694,353 @@ fn github_tree(agent: &ureq::Agent, repo: &str, sha: &str) -> Option<Vec<(String
     Some(tree.tree.into_iter().map(|e| (e.path, e.sha)).collect())
 }
 
-/// Match a ROM's title candidates against the fetched index — returns
-/// the exact filename to download (no 404 guessing).
-fn libretro_match<'a>(
-    index: &HashSet<String>,
-    section_key: &str,
+/// A section's Named_Boxarts listing — exact names (lowercased →
+/// listed spelling, so the download URL keeps the repo's casing) plus
+/// a tolerant map keyed by `lr_base` for names that only differ in
+/// article placement, punctuation or tags.
+pub(crate) struct LrIndex {
+    exact: HashMap<String, String>,
+    by_base: HashMap<String, Vec<String>>,
+}
+
+impl LrIndex {
+    fn new(names: &[String]) -> Self {
+        let mut exact = HashMap::new();
+        let mut by_base: HashMap<String, Vec<String>> = HashMap::new();
+        for n in names {
+            exact.insert(n.to_lowercase(), n.clone());
+            let stem = n
+                .rsplit_once('.')
+                .filter(|(_, e)| ["png", "jpg", "webp"].contains(&e.to_ascii_lowercase().as_str()))
+                .map_or(n.as_str(), |(s, _)| s);
+            let base = lr_base(stem);
+            if !base.is_empty() {
+                by_base.entry(base).or_default().push(n.clone());
+            }
+        }
+        Self { exact, by_base }
+    }
+
+    fn exact(&self, stem: &str) -> Option<&String> {
+        ["png", "jpg", "webp"]
+            .iter()
+            .find_map(|e| self.exact.get(&format!("{stem}.{e}").to_lowercase()))
+    }
+}
+
+/// Box regions — the box shape and the libretro scan depend on them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Region {
+    Usa,
+    Europe,
+    Japan,
+    World,
+    Other,
+}
+
+/// One tag ("USA", "USA, Europe", "U", "USA - RF", "Germany") → its
+/// region. The first listed region of a multi-region tag wins.
+fn region_token(tag: &str) -> Option<Region> {
+    let t = tag.trim().to_ascii_lowercase();
+    let first = t.split([',', '/']).next().unwrap_or("").trim();
+    let first = first.split(" - ").next().unwrap_or("").trim();
+    Some(match first {
+        "usa" | "us" | "u" | "ue" | "uj" | "america" | "canada" | "ntsc-u" | "ntsc" => Region::Usa,
+        "europe" | "eur" | "eu" | "e" | "pal" | "uk" | "germany" | "ger" | "france" | "fr"
+        | "spain" | "italy" | "netherlands" | "sweden" | "scandinavia" | "australia"
+        | "pal-e" | "pal-g" => Region::Europe,
+        "japan" | "jpn" | "jp" | "j" | "ntsc-j" => Region::Japan,
+        "world" | "w" | "jue" | "ju" => Region::World,
+        "korea" | "k" | "taiwan" | "china" | "asia" | "hong kong" | "brazil" => Region::Other,
+        _ => return None,
+    })
+}
+
+/// The region a name/stem declares: the first parenthesized tag that
+/// is a region ("(USA) (En,Fr,Es)", GoodTools "(U) [!]", "(USA - RF)"),
+/// else a bare `PAL`/`NTSC-U`/`NTSC-J` word ("…-PAL-GERMAN-…").
+pub(crate) fn region_of(s: &str) -> Option<Region> {
+    let mut rest = s;
+    while let Some(i) = rest.find('(') {
+        let tail = &rest[i + 1..];
+        let Some(j) = tail.find(')') else { break };
+        if let Some(r) = region_token(&tail[..j]) {
+            return Some(r);
+        }
+        rest = &tail[j + 1..];
+    }
+    let words: Vec<String> = s
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .map(|w| w.to_ascii_lowercase())
+        .collect();
+    for (i, w) in words.iter().enumerate() {
+        match w.as_str() {
+            "pal" => return Some(Region::Europe),
+            "ntsc" => {
+                return Some(match words.get(i + 1).map(String::as_str) {
+                    Some("j") => Region::Japan,
+                    _ => Region::Usa,
+                });
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Tolerant matching key: the name before its first tag, lowercased,
+/// the trailing/inline ", The" article and a leading "The" dropped,
+/// apostrophes removed and every other non-alphanumeric run folded to
+/// one space — so "Legend of Zelda, The - Majora's Mask 3D (Europe)",
+/// "The Legend of Zelda: Majora's Mask 3D" and the dump stem
+/// "Legend of Zelda - Majora's Mask 3D, The (US)" agree.
+pub(crate) fn lr_base(name: &str) -> String {
+    let s = name.to_lowercase();
+    let cut = s.find(['(', '[']).unwrap_or(s.len());
+    let mut b = s[..cut].replace(['\'', '’'], "");
+    // No-Intro moves articles behind the name ("Herr der Ringe, Der -
+    // …", "Legend of Zelda, The - …"): drop them there and in front,
+    // so both spellings meet.
+    for art in LR_ARTICLES {
+        for tail in [" -", " :", ":"] {
+            b = b.replace(&format!(", {art}{tail}"), tail);
+        }
+        let end = b.trim_end().len();
+        if b[..end].ends_with(&format!(", {art}")) {
+            b.truncate(end - art.len() - 2);
+        }
+    }
+    let mut words: Vec<&str> = b
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.len() > 1 && LR_ARTICLES.contains(&words[0]) {
+        words.remove(0);
+    }
+    words.join(" ")
+}
+
+/// Articles No-Intro/Redump names move behind the title.
+const LR_ARTICLES: &[&str] = &["the", "a", "an", "der", "die", "das", "le", "la", "les", "el", "il", "lo"];
+
+/// Libretro thumbnail filenames replace `&*/:`<>?\|"` with `_`.
+fn lr_file_stem(name: &str) -> String {
+    name.chars()
+        .map(|c| if "&*/:`<>?\\|\"".contains(c) { '_' } else { c })
+        .collect()
+}
+
+/// Prerelease/odd dumps sort after retail names in a tolerant bucket.
+fn lr_is_odd(name: &str) -> bool {
+    let l = name.to_lowercase();
+    [
+        "(beta", "(proto", "(demo", "(kiosk", "(sample", "(pirate", "(hack", "(unl", "(aftermarket",
+        "(virtual console", "(eshop", "(legit cia",
+    ]
+    .iter()
+    .any(|k| l.contains(k))
+}
+
+/// Tolerant lookup — the bucket for `base`, ordered: the wanted
+/// region, then World, then the other regions (USA, Europe, Japan,
+/// rest); retail before prerelease, fewer tags first.
+fn lr_tolerant(index: &LrIndex, base: &str, region: Option<Region>, out: &mut Vec<String>) {
+    // Very short bases ("zelda") are too ambiguous to guess with.
+    if base.len() < 4 {
+        return;
+    }
+    let Some(bucket) = index.by_base.get(base) else {
+        return;
+    };
+    let rank = |r: Option<Region>| -> u8 {
+        let order = [Region::Usa, Region::World, Region::Europe, Region::Japan, Region::Other];
+        match (region, r) {
+            (Some(w), Some(r)) if w == r => 0,
+            (_, Some(Region::World)) => 1,
+            (_, Some(r)) => 2 + order.iter().position(|o| *o == r).unwrap_or(5) as u8,
+            (_, None) => 9,
+        }
+    };
+    // A known region never falls back to region-less (TOSEC-style)
+    // names — those are usually other dumps sharing the base name.
+    let mut v: Vec<&String> = bucket
+        .iter()
+        .filter(|n| region.is_none() || region_of(n).is_some())
+        .collect();
+    v.sort_by_key(|n| (lr_is_odd(n), rank(region_of(n)), n.matches('(').count(), n.len()));
+    for n in v {
+        if !out.contains(n) {
+            out.push(n.clone());
+        }
+    }
+}
+
+/// Libretro filenames to try for a ROM, best first: the exact
+/// identity names (serial/hash → No-Intro/Redump name), the same
+/// identities matched tolerantly, then the title candidates exactly
+/// (`title_variants`), then tolerantly. Identity always wins — the
+/// card title can be ambiguous ("The Legend of Zelda" is also the NES
+/// Virtual Console game in the 3DS listing).
+fn libretro_candidates(
+    index: &LrIndex,
+    ids: &[String],
     candidates: &[String],
-) -> Option<String> {
-    let folder = libretro_folder(section_key)?;
+    hint: Option<Region>,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let push = |n: &String, out: &mut Vec<String>| {
+        if !out.contains(n) {
+            out.push(n.clone());
+        }
+    };
+    // Per identity (they come region-ordered): its exact name, then
+    // its tolerant matches — "Kirby - Planet Robobot (Europe) (En,…)"
+    // is listed as "… (Europe).png", which must beat the next
+    // identity's exact Japanese name.
+    for id in ids {
+        if let Some(n) = index.exact(&lr_file_stem(id)) {
+            push(n, &mut out);
+        }
+        lr_tolerant(index, &lr_base(id), region_of(id).or(hint), &mut out);
+    }
     for c in candidates {
         for t in title_variants(c) {
-            for ext in ["png", "webp", "jpg"] {
-                let name = format!("{t}.{ext}");
-                if index.contains(&name.to_lowercase()) {
-                    return Some(format!(
-                        "{LIBRETRO_BASE}{}/Named_Boxarts/{}",
-                        escape(folder),
-                        escape(&name)
-                    ));
+            for stem in [t.clone(), lr_file_stem(&t)] {
+                if let Some(n) = index.exact(&stem) {
+                    push(n, &mut out);
                 }
             }
         }
     }
-    None
+    for c in candidates {
+        lr_tolerant(index, &lr_base(c), region_of(c).or(hint), &mut out);
+    }
+    out.truncate(6);
+    out
+}
+
+/// thumbnails.libretro.com stopped serving files (its index is empty
+/// and every name 404s) — once a listed name fails there but loads
+/// from the GitHub mirror, skip the CDN for the rest of the session.
+static LR_CDN_DEAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn lr_urls(folder: &str, file: &str) -> [String; 2] {
+    [
+        format!("{LIBRETRO_BASE}{}/Named_Boxarts/{}", escape(folder), escape(file)),
+        format!(
+            "https://raw.githubusercontent.com/libretro-thumbnails/{}/master/Named_Boxarts/{}",
+            folder.replace(' ', "_"),
+            escape(file)
+        ),
+    ]
+}
+
+fn is_cover_image(bytes: &[u8]) -> bool {
+    bytes.len() >= 1024 && image::load_from_memory(bytes).is_ok()
+}
+
+/// A git symlink served raw is its target path ("Star Fox 64 3D (USA)
+/// (En,Fr,Es) (Rev 2).png") — the repo dedups revisions that way.
+fn lr_symlink_target(bytes: &[u8]) -> Option<String> {
+    if bytes.len() > 512 || bytes.contains(&0) {
+        return None;
+    }
+    let t = std::str::from_utf8(bytes).ok()?.trim();
+    let l = t.to_ascii_lowercase();
+    if !(l.ends_with(".png") || l.ends_with(".jpg") || l.ends_with(".webp")) {
+        return None;
+    }
+    Some(t.rsplit('/').next()?.to_string())
+}
+
+/// One Named_Boxarts file — CDN first (unless known dead), then the
+/// GitHub mirror, following a symlink once.
+fn libretro_bytes(agent: &ureq::Agent, folder: &str, file: &str) -> Option<Vec<u8>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let get = |url: &str| -> Option<Vec<u8>> {
+        let mut r = agent.get(url).header("User-Agent", "AES_Oxide").call().ok()?;
+        r.body_mut().read_to_vec().ok()
+    };
+    let [cdn, raw] = lr_urls(folder, file);
+    if !LR_CDN_DEAD.load(Relaxed) {
+        if let Some(b) = get(&cdn).filter(|b| is_cover_image(b)) {
+            return Some(b);
+        }
+    }
+    let b = get(&raw)?;
+    let b = if is_cover_image(&b) {
+        b
+    } else {
+        let target = lr_symlink_target(&b)?;
+        get(&lr_urls(folder, &target)[1]).filter(|b| is_cover_image(b))?
+    };
+    LR_CDN_DEAD.store(true, Relaxed);
+    Some(b)
+}
+
+/// Exact identities for a ROM's libretro lookup — the No-Intro /
+/// Redump names its serial maps to (`serials.json`, generated from
+/// libretro-database dats), ordered by the dump's region hint.
+/// Hash-resolved sections (NES/SNES/GBA/Genesis/FBN/MAME) already
+/// carry the exact name as their title.
+fn rom_identity_names(section_key: &str, path: &Path, hint: Option<Region>) -> Vec<String> {
+    let serial = match section_key {
+        "3DS" => n3ds_product_code(path),
+        "N64" => n64_game_code(path),
+        "GCN" | "WII" => dolphin_game_code(path),
+        "PSX" | "PS2" => ps_disc_serial(path),
+        "PSP" => psp_sfo_read(path).and_then(|(id, _)| id),
+        _ => None,
+    };
+    let Some(serial) = serial else {
+        return Vec::new();
+    };
+    let mut names = serial_names(section_key, &serial);
+    // A region-free serial (3DS "CTR-P-AT3A") lists every region's
+    // name — the dump's own region first, eShop/odd dumps last.
+    names.sort_by_key(|n| (hint.is_some() && region_of(n) != hint, lr_is_odd(n)));
+    names
+}
+
+/// `serials.json`: section → squashed serial → names.
+fn serial_names(section_key: &str, serial: &str) -> Vec<String> {
+    static DB: OnceLock<HashMap<String, HashMap<String, Vec<String>>>> = OnceLock::new();
+    let db = DB.get_or_init(|| serde_json::from_str(&db_json("serials.json")).unwrap_or_default());
+    db.get(section_key)
+        .and_then(|m| m.get(&ps_serial_key(serial)))
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// N64 cartridge game code ("NSME") at header 0x3B — normalized from
+/// the byte-swapped (.v64) and word-swapped (.n64) layouts first.
+fn n64_game_code(path: &Path) -> Option<String> {
+    let (bytes, _) = cart_rom_bytes(path, &["z64", "v64", "n64"])?;
+    n64_game_code_in(bytes.get(..0x40)?)
+}
+
+fn n64_game_code_in(head: &[u8]) -> Option<String> {
+    let mut h = head.get(..0x40)?.to_vec();
+    match h[..4] {
+        [0x80, 0x37, 0x12, 0x40] => {}
+        [0x37, 0x80, 0x40, 0x12] => h.chunks_exact_mut(2).for_each(|c| c.swap(0, 1)),
+        [0x40, 0x12, 0x37, 0x80] => h.chunks_exact_mut(4).for_each(|c| c.reverse()),
+        _ => return None,
+    }
+    let code = &h[0x3B..0x3F];
+    code.iter()
+        .all(|b| b.is_ascii_alphanumeric())
+        .then(|| code.iter().map(|&b| b as char).collect())
+}
+
+/// GameCube/Wii disc game code — the first four chars of the volume
+/// header's game id ("GZLE01" → "GZLE"), the Redump serial core.
+fn dolphin_game_code(path: &Path) -> Option<String> {
+    let hdr = dolphin_disc_header(path)?;
+    let code = &hdr[..4];
+    code.iter()
+        .all(|b| b.is_ascii_alphanumeric())
+        .then(|| code.iter().map(|&b| b as char).collect())
 }
 
 // ------------------------------------------------------------------
@@ -3712,7 +4138,7 @@ fn bing_image_urls(html: &str) -> Vec<String> {
 
 /// DuckDuckGo image API — fetch the search page once to grab the VQD
 /// token, then the `i.js` JSON feed (`results[].image`).
-fn ddg_image_urls(agent: &ureq::Agent, q: &str, target: f32) -> Vec<String> {
+fn ddg_image_urls(agent: &ureq::Agent, q: &str, aspects: &[f32]) -> Vec<String> {
     let main = format!(
         "https://duckduckgo.com/?q={}&iax=images&ia=images",
         escape(q)
@@ -3760,7 +4186,7 @@ fn ddg_image_urls(agent: &ureq::Agent, q: &str, target: f32) -> Vec<String> {
     // happens post-download, this just orders the downloads.
     results.sort_by_key(|e| match (e.width, e.height) {
         (Some(w), Some(h)) if w > 0 && h > 0 => {
-            ((w as f32 / h as f32 - target).abs() * 1000.0) as i64
+            (shape_dist(w as f32, h as f32, aspects) * 1000.0) as i64
         }
         _ => 400,
     });
@@ -3797,13 +4223,18 @@ fn extract_vqd(html: &str) -> Option<String> {
 /// are in and the second engine had a short grace window, or the
 /// budget elapses — a dead/unreachable engine never stalls the
 /// search at its full timeout.
-fn image_candidates(agent: &ureq::Agent, q: &str, target: f32, budget: Duration) -> Vec<String> {
+fn image_candidates(
+    agent: &ureq::Agent,
+    q: &str,
+    aspects: &'static [f32],
+    budget: Duration,
+) -> Vec<String> {
     let (tx, rx) = mpsc::channel::<(u8, Vec<String>)>();
     let a = agent.clone();
     let q2 = q.to_string();
     let tx2 = tx.clone();
     std::thread::spawn(move || {
-        let _ = tx2.send((0, ddg_image_urls(&a, &q2, target)));
+        let _ = tx2.send((0, ddg_image_urls(&a, &q2, aspects)));
     });
     let a = agent.clone();
     let q2 = q.to_string();
@@ -3888,56 +4319,119 @@ fn cover_url_score(u: &str) -> i32 {
         "auction",
         "cash-crusaders",
         "cash_converters",
+        // Shop listings photograph the used case they sell.
+        "/cdn/shop/",
+        "shopify",
+        "ricardo",
+        "kleinanzeigen",
+        "vinted",
+        "mercari",
+        "depop",
+        "rebuy",
+        "webuy",
     ]
     .iter()
     .any(|k| u.contains(k))
     {
         -2
+    } else if [
+        // Bundles, collector boxes and console packs are not the game
+        // box front.
+        "bundle",
+        "special-edition",
+        "special_edition",
+        "specialedition",
+        "limited-edition",
+        "limited_edition",
+        "collector",
+        "steelbook",
+        "console",
+        "amiibo",
+    ]
+    .iter()
+    .any(|k| u.contains(k))
+    {
+        -1
     } else {
         0
     }
 }
 
-/// `FetchImageResults` → first validating download. Returns the saved
-/// sidecar path. Both image engines run in parallel (`image_candidates`)
-/// — Lacrima queries them sequentially, but a dead engine would burn
-/// its whole timeout per query otherwise.
+/// `FetchImageResults` → the best validating download. Returns the
+/// saved sidecar path, plus whether any engine answered at all (an
+/// offline run must not count as "searched, nothing better found").
+/// Both image engines run in parallel (`image_candidates`) — Lacrima
+/// queries them sequentially, but a dead engine would burn its whole
+/// timeout per query otherwise.
 fn web_image_fetch(
     agent: &ureq::Agent,
     title: &str,
     platform: &str,
     rom: &Path,
-    section_key: &str,
+    aspects: &'static [f32],
     cancel: &std::sync::atomic::AtomicBool,
-) -> Option<PathBuf> {
+) -> (Option<PathBuf>, bool) {
     let ok = || !cancel.load(std::sync::atomic::Ordering::Relaxed);
-    let target = cover_target(section_key);
+    let mut reachable = false;
+    // Fallbacks across queries: a flat scan of the wrong shape beats a
+    // photo, and either only lands when no query found a real front.
+    let mut fallback: Option<(Vec<u8>, CoverClass)> = None;
     for q in cover_queries(title, platform) {
         if !ok() {
-            return None;
+            return (None, reachable);
         }
-        let candidates = image_candidates(agent, &q, target, Duration::from_millis(4500));
-        // First `Good` (flat front cover) wins. A landscape hit (flat
-        // front+back+spine scan) and a product photo/3D mockup are
-        // still saved as last-resort fallbacks — a real front cover
-        // beats either whenever one lands.
-        let mut photo: Option<Vec<u8>> = None;
-        let mut landscape: Option<Vec<u8>> = None;
-        for img in candidates {
-            match download_classify(agent, &img, section_key) {
-                Some((b, CoverClass::Good)) => {
-                    return ok().then(|| save_cover(rom, &b)).flatten();
-                }
-                Some((b, CoverClass::Photo)) if photo.is_none() => photo = Some(b),
-                Some((b, CoverClass::Landscape)) if landscape.is_none() => landscape = Some(b),
-                _ => {}
+        let candidates = image_candidates(agent, &q, aspects, Duration::from_millis(4500));
+        if candidates.is_empty() {
+            continue;
+        }
+        reachable = true;
+        match pick_cover(agent, &candidates, aspects, cancel) {
+            Some((b, CoverClass::Good)) => {
+                return (ok().then(|| save_cover(rom, &b)).flatten(), true);
             }
-        }
-        if let Some(b) = landscape.or(photo) {
-            return ok().then(|| save_cover(rom, &b)).flatten();
+            Some((b, c)) => {
+                if fallback.as_ref().is_none_or(|(_, f)| c.rank() < f.rank()) {
+                    fallback = Some((b, c));
+                }
+            }
+            None => {}
         }
     }
-    None
+    let saved = fallback.and_then(|(b, _)| ok().then(|| save_cover(rom, &b)).flatten());
+    (saved, reachable)
+}
+
+/// Downloads + classifies candidates in parallel batches (in the
+/// engines' ranked order) and returns the first `Good` one — else the
+/// best fallback (wrong-shape flat art, then a photo).
+fn pick_cover(
+    agent: &ureq::Agent,
+    candidates: &[String],
+    aspects: &[f32],
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Option<(Vec<u8>, CoverClass)> {
+    let mut fallback: Option<(Vec<u8>, CoverClass)> = None;
+    for batch in candidates.chunks(6).take(3) {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let results: Vec<Option<(Vec<u8>, CoverClass)>> = std::thread::scope(|s| {
+            let hs: Vec<_> = batch
+                .iter()
+                .map(|u| s.spawn(move || download_classify(agent, u, aspects)))
+                .collect();
+            hs.into_iter().map(|h| h.join().ok().flatten()).collect()
+        });
+        for r in results.into_iter().flatten() {
+            if matches!(r.1, CoverClass::Good) {
+                return Some(r);
+            }
+            if fallback.as_ref().is_none_or(|(_, f)| r.1.rank() < f.rank()) {
+                fallback = Some(r);
+            }
+        }
+    }
+    fallback
 }
 
 fn bing_candidates(agent: &ureq::Agent, q: &str) -> Option<Vec<String>> {
@@ -3957,40 +4451,114 @@ fn bing_candidates(agent: &ureq::Agent, q: &str) -> Option<Vec<String>> {
     (!urls.is_empty()).then_some(urls)
 }
 
-/// Cover quality tiers — `Good` is a flat front cover filling the
-/// frame; `Photo` is a product shot/3D mockup (the object floats on
-/// a uniform background, so all four edges have uniform borders);
-/// `Landscape` is a flat front+back+spine scan or a banner.
+/// Cover quality tiers — `Good` is a flat front cover of the box's
+/// shape; `Photo` is a product shot/3D mockup or a case photographed
+/// on a table (uniform borders on every edge, or the case's own edges
+/// inset in the frame); `WrongShape` is flat art that isn't shaped
+/// like this box's front (front+back+spine scans, banners, key art).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CoverClass {
     Good,
     Photo,
-    Landscape,
+    WrongShape,
 }
 
-/// The box-front aspect ratio the section's real covers cluster
-/// around — Dreamcast/PSX/Saturn jewel-case fronts are ~square, the
-/// keep-case boxes (X360, PS2, …) portrait.
-fn cover_target(section_key: &str) -> f32 {
-    match section_key {
-        "DC" | "PSX" | "SATURN" => 1.0,
-        _ => 0.72,
+impl CoverClass {
+    /// Fallback order: flat art of the wrong shape beats a photo.
+    fn rank(self) -> u8 {
+        match self {
+            CoverClass::Good => 0,
+            CoverClass::WrongShape => 1,
+            CoverClass::Photo => 2,
+        }
+    }
+}
+
+/// Width/height ratios the section's real box fronts have, measured
+/// from the libretro Named_Boxarts scans per region (first = most
+/// common). 3DS cases are wider than tall (1.13); NA/PAL N64 and SNES
+/// boxes are landscape while Japanese ones are portrait; GBA boxes
+/// are square outside Japan; Saturn long boxes differ NA/PAL; jewel
+/// cases (PSX/DC, JP Saturn) are square; keep cases ~0.71, PSP 0.58,
+/// Switch 0.62. An unknown region accepts every shape the section has.
+pub(crate) fn cover_aspects(section_key: &str, region: Option<Region>) -> &'static [f32] {
+    use Region::*;
+    match (section_key, region) {
+        ("3DS", _) => &[1.13],
+        ("N64", Some(Japan)) => &[0.72],
+        ("N64", Some(Usa | Europe)) => &[1.37],
+        ("N64", _) => &[1.37, 0.72],
+        ("SNES", Some(Japan)) => &[0.55],
+        ("SNES", Some(Usa | Europe)) => &[1.41],
+        ("SNES", _) => &[1.41, 0.55],
+        ("NES", Some(Japan) | None) => &[0.71, 1.45],
+        ("GBA", Some(Japan)) => &[0.55],
+        ("GBA", Some(Usa | Europe)) => &[1.0],
+        ("GBA", _) => &[1.0, 0.55],
+        ("SATURN", Some(Usa)) => &[0.59, 0.71],
+        ("SATURN", Some(Europe)) => &[0.65],
+        ("SATURN", Some(Japan)) => &[1.0],
+        ("SATURN", _) => &[0.62, 1.0],
+        ("DC" | "PSX", _) => &[1.0],
+        ("PSP", _) => &[0.58],
+        ("SWITCH", _) => &[0.62],
+        ("PS3" | "PS4", _) => &[0.8],
+        _ => &[0.71],
+    }
+}
+
+/// Max log-ratio distance (~±17%) from a box shape that still counts
+/// as that shape — scans vary a little, a front+back scan (2x) or a
+/// portrait photo of a landscape case doesn't.
+const SHAPE_TOL: f32 = 0.16;
+
+/// Log-ratio distance of `w`x`h` from the nearest accepted shape.
+fn shape_dist(w: f32, h: f32, aspects: &[f32]) -> f32 {
+    if aspects.is_empty() || w <= 0.0 || h <= 0.0 {
+        return 0.0;
+    }
+    let a = (w / h).ln();
+    aspects
+        .iter()
+        .map(|t| (a - t.ln()).abs())
+        .fold(f32::MAX, f32::min)
+}
+
+/// Shape + photo verdict for a decoded candidate (after border trim).
+fn classify_cover(d: &image::RgbaImage, sides: &Sides, aspects: &[f32]) -> CoverClass {
+    if shape_dist(d.width() as f32, d.height() as f32, aspects) > SHAPE_TOL {
+        // Not this box's shape — a flat front+back scan, banner or key
+        // art (this also catches case photos whose backdrop changes
+        // the frame's shape: a 3DS case on a table is a portrait shot).
+        CoverClass::WrongShape
+    } else if sides.all() || has_inset_vertical_edges(d) {
+        // Uniform borders on every edge — the object floats on a
+        // backdrop, i.e. a product photo or 3D mockup — or a sharp
+        // inset rectangle edge on both sides: a physical case
+        // photographed inside the frame.
+        CoverClass::Photo
+    } else {
+        CoverClass::Good
     }
 }
 
 /// GET + decode/size gate (Lacrima's `TryValidateAutoCoverImageBytes`).
 /// Returns `(bytes, class)` — the final image payload (trimmed &
-/// re-encoded when borders were cut), classified `Good`/`Photo`/
-/// `Landscape`. Nothing is written here: the caller saves only the
-/// winning candidate — the old per-candidate save churned `.img`
-/// mid-fetch and the card decode pool could cache an early loser
-/// permanently (card showed a photo while `.img` held the real art).
+/// re-encoded when borders were cut) and its `CoverClass`. Nothing is
+/// written here: the caller saves only the winning candidate — the
+/// old per-candidate save churned `.img` mid-fetch and the card decode
+/// pool could cache an early loser permanently.
 fn download_classify(
     agent: &ureq::Agent,
     url: &str,
-    section_key: &str,
+    aspects: &[f32],
 ) -> Option<(Vec<u8>, CoverClass)> {
     let mut r = agent.get(url).header("User-Agent", BING_UA).call().ok()?;
     let bytes = r.body_mut().read_to_vec().ok()?;
+    classify_bytes(bytes, aspects)
+}
+
+fn classify_bytes(bytes: Vec<u8>, aspects: &[f32]) -> Option<(Vec<u8>, CoverClass)> {
     if bytes.len() < 2 * 1024 {
         return None;
     }
@@ -4003,22 +4571,7 @@ fn download_classify(
     if d.width() < 120 || d.height() < 120 {
         return None;
     }
-    let max_ratio = cover_target(section_key) + 0.12;
-    let class = if d.width() as f32 > d.height() as f32 * max_ratio {
-        // Landscape beyond the section's box-front tolerance — a
-        // flat scan or banner (this also catches box photos whose
-        // white margins hid a landscape object).
-        CoverClass::Landscape
-    } else if sides.all() || has_inset_vertical_edges(d) {
-        // Uniform borders on every edge — the object floats on a
-        // backdrop, i.e. a product photo or 3D mockup — or a sharp
-        // inset rectangle edge on both sides: a physical case
-        // photographed inside the frame. Both are photos, not flat
-        // art.
-        CoverClass::Photo
-    } else {
-        CoverClass::Good
-    };
+    let class = classify_cover(d, &sides, aspects);
     let bytes = match trimmed {
         Some(t) => {
             // Re-encode so the sidecar carries the cropped art.
@@ -4195,6 +4748,14 @@ fn trim_borders(img: &image::RgbaImage) -> (Option<image::RgbaImage>, Sides) {
         w,
         h,
     };
+    // Only cut an axis whose BOTH edges carry a bar — canvas padding
+    // and photo backdrops surround the art, while a one-sided white
+    // band is part of the box (the 3DS "NINTENDO 3DS" side banner).
+    // Padding is roughly centered too: a 13px top bar against a 139px
+    // bottom one is a white box design, not a canvas.
+    let both = |a: u32, b: u32| a > 0 && b > 0 && (a.max(b) <= 6 || a.min(b) * 4 >= a.max(b));
+    let (l, r) = if both(l, r) { (l, r) } else { (0, 0) };
+    let (t, b) = if both(t, b) { (t, b) } else { (0, 0) };
     let (cw, ch) = (w - l - r, h - t - b);
     if (l + r < 4 && t + b < 4) || cw < w / 3 || ch < h / 3 {
         return (None, sides);
@@ -4261,6 +4822,7 @@ pub fn spawn_resolver(
                         path: path.clone(),
                         title: None,
                         cover: None,
+                        cover_replaced: false,
                     });
                     if info.title.is_some() || info.cover.is_some() {
                         if tx.send(info).is_err() {
@@ -4274,22 +4836,37 @@ pub fn spawn_resolver(
     rx
 }
 
+/// Bumped when the auto cover pipeline changes enough that covers it
+/// wrote before must be re-fetched once (manual picks never are).
+/// 1 = exact-identity libretro lookup, per-region box shapes, GitHub
+/// mirror for the dead thumbnail CDN.
+const COVER_REV: u32 = 1;
+/// Bumped when an auto title reader improves (3DS: the long SMDH
+/// title); a stale auto title re-resolves once.
+const TITLE_REV: u32 = 1;
+
 fn resolve_one(
     agent: &ureq::Agent,
     section_key: &str,
     platform: &str,
-    index: Option<&HashSet<String>>,
+    index: Option<&LrIndex>,
     path: &Path,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> RomInfo {
     use std::sync::atomic::Ordering::Relaxed;
     let ok = || !cancel.load(Relaxed);
     let cached = cover_path(path);
+    let doc = load_meta(path).unwrap_or_default();
     // Title: sidecar → database/binary → stem. A cached 3DS product
-    // code (CTR-/KTR-/TWL-) is a stale scan artifact — bypass it so
-    // the binary inspection replaces it (Lacrima's self-heal).
-    let title = cached_title(path)
-        .filter(|t| section_key != "3DS" || !looks_like_3ds_product_code(t))
+    // code (CTR-/KTR-/TWL-) is a stale scan artifact, and an auto 3DS
+    // title from an older reader (the short SMDH title) is re-read
+    // once — the binary inspection replaces both (Lacrima's self-
+    // heal). User-edited titles are never touched.
+    let sidecar = cached_title(path);
+    let stale_3ds = section_key == "3DS" && !doc.user_edited && doc.title_rev < TITLE_REV;
+    let title = sidecar
+        .clone()
+        .filter(|t| section_key != "3DS" || (!looks_like_3ds_product_code(t) && !stale_3ds))
         .or_else(|| {
             let t = match section_key {
                 "X360" => x360_title(path),
@@ -4331,69 +4908,189 @@ fn resolve_one(
                     save_cached_title(path, t);
                 }
             }
-            t
+            // A re-read that found nothing (encrypted dump) keeps the
+            // old sidecar unless it is a product code.
+            t.or_else(|| sidecar.filter(|s| !looks_like_3ds_product_code(s)))
         });
-    let stem = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    // PS3 dumps ship their own art — ICON0.PNG is the icon RPCS3's
-    // game list shows (PIC1.PNG the full back art). Guaranteed
-    // correct and instant; it wins over the web lottery, which can
-    // land case photos — the "good cover replaced by a photo" churn.
-    let ps3_local = || -> Option<PathBuf> {
-        if !ok() {
-            return None;
-        }
-        // PS4 dumps ship sce_sys/icon0.png; same treatment as PS3.
-        let icon = match section_key {
-            "PS3" => ps3_local_cover(path)?,
-            "PS4" => ps4_local_cover(path)?,
-            _ => return None,
-        };
-        let dst = cover_path(path);
-        if let Some(d) = dst.parent() {
-            let _ = std::fs::create_dir_all(d);
-        }
-        std::fs::copy(&icon, &dst).ok().map(|_| dst)
-    };
-    let cover = if cached.exists() && cached_is_front(&cached, section_key) {
+
+    // Cover: a manual pick is final; an auto cover is kept while it is
+    // from the current pipeline and still looks like a front. Covers
+    // from an older pipeline are re-fetched once — the old file stays
+    // when nothing better turns up.
+    let manual = cover_is_manual(&doc);
+    let have = cached.exists();
+    let keep = have
+        && (manual || (doc.cover_rev >= COVER_REV && cached_is_front(&cached, section_key)));
+    let mut cover_replaced = false;
+    let cover = if keep {
         Some(cached)
     } else {
-        ps3_local().or_else(|| {
-            // Title candidates in Lacrima's order: resolved title
-            // first, then the stem and its region-stripped form.
-            let mut cands: Vec<String> = Vec::new();
-            if let Some(t) = &title {
-                cands.push(t.clone());
-            }
-            let clean = strip_region(&stem).to_string();
-            if !clean.is_empty() && !cands.iter().any(|c| c.eq_ignore_ascii_case(&clean)) {
-                cands.push(clean.clone());
-            }
-            // 1. LibRetro via the platform index — a local match, not
-            //    a URL ladder.
-            let mut hit = index.and_then(|idx| libretro_match(idx, section_key, &cands));
-            if hit.is_none() && index.is_none() {
-                // No index at all — fall back to a *trimmed* ladder
-                // (the top region suffixes only) rather than the full
-                // 96-URL crawl.
-                hit = ladder_fallback(agent, section_key, &cands);
-            }
-            let dl = hit.and_then(|url| download_cover(agent, url.as_str(), path, cancel));
-            dl.or_else(|| {
-                // 2. Search-engine image lookup (Lacrima's web-search
-                //    fallback) — the real X360 coverage source.
-                let t = title.as_deref().unwrap_or(&clean);
-                web_image_fetch(agent, t, platform, path, section_key, cancel)
-            })
-        })
+        let (fetched, searched) =
+            fetch_cover(agent, section_key, platform, index, path, title.as_deref(), cancel);
+        if ok() && (fetched.is_some() || searched) {
+            stamp_cover_rev(path);
+        }
+        cover_replaced = have && fetched.is_some();
+        fetched.or_else(|| have.then_some(cached))
     };
     RomInfo {
         path: path.to_path_buf(),
         title,
         cover,
+        cover_replaced,
     }
+}
+
+/// A cover the user chose in the editor. Covers saved by the editor
+/// before `cover_manual` existed carry only `user_edited` (and no
+/// pipeline stamp) — they count as manual too, so no pick is lost.
+fn cover_is_manual(doc: &RomMetaDoc) -> bool {
+    doc.cover_manual || (doc.user_edited && doc.cover_rev == 0)
+}
+
+/// Record that the current pipeline produced (or confirmed) the auto
+/// cover — the one-time re-fetch is done.
+fn stamp_cover_rev(rom: &Path) {
+    let mut doc = load_meta(rom).unwrap_or_default();
+    if doc.cover_rev != COVER_REV || doc.cover_manual {
+        doc.cover_rev = COVER_REV;
+        doc.cover_manual = false;
+        let _ = save_meta(rom, &doc);
+    }
+}
+
+/// Dump-name noise that is not part of the game's name: a leading
+/// 4-digit release number ("0494 - …") and "-decrypted"/".nkit"
+/// suffixes.
+fn clean_rom_stem(stem: &str) -> String {
+    let mut s = stem.trim().to_string();
+    loop {
+        let l = s.to_ascii_lowercase();
+        let cut = ["-decrypted", "_decrypted", " decrypted", ".decrypted", ".nkit", "-nkit"]
+            .iter()
+            .find(|suf| l.ends_with(*suf))
+            .map(|suf| s.len() - suf.len());
+        match cut {
+            Some(n) => s = s[..n].trim_end().to_string(),
+            None => break,
+        }
+    }
+    let b = s.as_bytes();
+    if b.len() > 7 && b[..4].iter().all(u8::is_ascii_digit) && &b[4..7] == b" - " {
+        s = s[7..].to_string();
+    }
+    s
+}
+
+/// The searchable form of a dump/No-Intro name: tags cut, a moved
+/// article restored and " - " read as the subtitle colon —
+/// "Legend of Zelda, The - A Link Between Worlds (USA) (En,Fr,Es)" →
+/// "The Legend of Zelda: A Link Between Worlds".
+fn natural_title(name: &str) -> String {
+    let cut = name.find(['(', '[']).unwrap_or(name.len());
+    let base = name[..cut].trim().trim_end_matches(['-', ',']).trim();
+    let (head, tail) = match base.split_once(" - ") {
+        Some((h, t)) => (h.trim(), Some(t.trim())),
+        None => (base, None),
+    };
+    // "Herr der Ringe, Der" → "Der Herr der Ringe".
+    let unmove = |part: &str| -> String {
+        if let Some((name, art)) = part.rsplit_once(", ") {
+            if LR_ARTICLES.contains(&art.to_lowercase().as_str()) {
+                return format!("{art} {name}");
+            }
+        }
+        part.to_string()
+    };
+    let head = unmove(head);
+    let tail = tail.map(unmove);
+    let out = match tail {
+        Some(t) => format!("{head}: {}", t.replace(" - ", ": ")),
+        None => head,
+    };
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Fetch a fresh cover: PS3/PS4 dump icons, then libretro (exact
+/// identity first), then the web search. Returns the saved sidecar
+/// and whether a source actually answered (offline runs don't count).
+fn fetch_cover(
+    agent: &ureq::Agent,
+    section_key: &str,
+    platform: &str,
+    index: Option<&LrIndex>,
+    path: &Path,
+    title: Option<&str>,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> (Option<PathBuf>, bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let ok = || !cancel.load(Relaxed);
+    if !ok() {
+        return (None, false);
+    }
+    // PS3 dumps ship their own art — ICON0.PNG is the icon RPCS3's
+    // game list shows; PS4 dumps sce_sys/icon0.png. Guaranteed correct
+    // and instant; it wins over the web lottery.
+    let icon = match section_key {
+        "PS3" => ps3_local_cover(path),
+        "PS4" => ps4_local_cover(path),
+        _ => None,
+    };
+    if let Some(icon) = icon {
+        let dst = cover_path(path);
+        if let Some(d) = dst.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        return (std::fs::copy(&icon, &dst).ok().map(|_| dst), true);
+    }
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // Title candidates: resolved title first, then the stem (region-
+    // stripped) and its dump-noise-free form.
+    let mut cands: Vec<String> = Vec::new();
+    for c in [
+        title.map(str::to_string),
+        Some(strip_region(&stem).to_string()),
+        Some(clean_rom_stem(&stem)),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !c.is_empty() && !cands.iter().any(|e| e.eq_ignore_ascii_case(&c)) {
+            cands.push(c);
+        }
+    }
+    let hint = region_of(&stem).or_else(|| title.and_then(region_of));
+    let ids = rom_identity_names(section_key, path, hint);
+    let hint = hint.or_else(|| ids.first().and_then(|n| region_of(n)));
+
+    // 1. LibRetro — exact identity, then title matches, against the
+    //    section's listing (a no-index run guesses a short ladder).
+    if let Some(folder) = libretro_folder(section_key) {
+        let names = match index {
+            Some(idx) => libretro_candidates(idx, &ids, &cands, hint),
+            None => ladder_names(&ids, &cands),
+        };
+        for n in names {
+            if !ok() {
+                return (None, false);
+            }
+            if let Some(b) = libretro_bytes(agent, folder, &n) {
+                return (ok().then(|| save_cover(path, &b)).flatten(), true);
+            }
+        }
+    }
+    // 2. Web image search with the precise title (the identity's
+    //    name when known) and the box shape for the dump's region.
+    let query = ids
+        .first()
+        .map(|n| natural_title(n))
+        .or_else(|| title.map(|t| natural_title(&clean_rom_stem(t))))
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| natural_title(&clean_rom_stem(&stem)));
+    web_image_fetch(agent, &query, platform, path, cover_aspects(section_key, hint), cancel)
 }
 
 /// Photo-of-an-object detection: a physical case photographed
@@ -4456,34 +5153,22 @@ fn cached_is_front(p: &Path, _section_key: &str) -> bool {
 }
 
 /// Network-less guess ladder used only when the libretro index can't
-/// be fetched — base + top region suffixes, 3 extensions.
-fn ladder_fallback(
-    agent: &ureq::Agent,
-    section_key: &str,
-    candidates: &[String],
-) -> Option<String> {
-    let folder = libretro_folder(section_key)?;
-    for c in candidates {
-        for t in title_variants_lite(c) {
-            for ext in ["webp", "jpg", "png"] {
-                let url = format!(
-                    "{LIBRETRO_BASE}{}/Named_Boxarts/{}.{ext}",
-                    escape(folder),
-                    escape(&t)
-                );
-                let Ok(mut resp) = agent.get(&url).call() else {
-                    continue;
-                };
-                let Ok(bytes) = resp.body_mut().read_to_vec() else {
-                    continue;
-                };
-                if bytes.len() >= 1024 && image::load_from_memory(&bytes).is_ok() {
-                    return Some(url);
-                }
-            }
+/// be fetched — the identity names, then base + top region suffixes
+/// (the repos hold .png only).
+fn ladder_names(ids: &[String], candidates: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let names = ids
+        .iter()
+        .cloned()
+        .chain(candidates.iter().flat_map(|c| title_variants_lite(c)));
+    for n in names {
+        let f = format!("{}.png", lr_file_stem(&n));
+        if !out.contains(&f) {
+            out.push(f);
         }
     }
-    None
+    out.truncate(10);
+    out
 }
 
 /// Trimmed `ExpandTitleVariants` — base + display + stripped + the
@@ -4510,23 +5195,6 @@ fn title_variants_lite(title: &str) -> Vec<String> {
         }
     }
     out
-}
-
-fn download_cover(
-    agent: &ureq::Agent,
-    url: &str,
-    rom: &Path,
-    cancel: &std::sync::atomic::AtomicBool,
-) -> Option<PathBuf> {
-    let mut resp = agent.get(url).call().ok()?;
-    let bytes = resp.body_mut().read_to_vec().ok()?;
-    if bytes.len() < 64 || image::load_from_memory(&bytes).is_err() {
-        return None;
-    }
-    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-        return None;
-    }
-    save_cover(rom, &bytes)
 }
 
 // ------------------------------------------------------------------
@@ -4572,6 +5240,21 @@ pub struct RomMetaDoc {
     /// so the next launch starts in the right orientation.
     pub screen_rotation: u8,
     pub detected_rotation: u8,
+    /// Embedded 3DS core: how the two screens are laid out (the layout
+    /// index in bits 0-6, bit 7 = screens swapped).
+    pub screen_layout: u8,
+    /// Embedded N64 core: port 1's accessory for this game
+    /// (`n64::ACC_*`); `None` = the section default.
+    pub n64_accessory: Option<u8>,
+    /// The cover sidecar was picked in the metadata editor — the auto
+    /// fetch never replaces it.
+    pub cover_manual: bool,
+    /// `COVER_REV` of the auto fetch that wrote the cover (0 = an old
+    /// pipeline, re-fetched once unless the cover is manual).
+    pub cover_rev: u32,
+    /// `TITLE_REV` of the auto title (0 = an old reader; 3DS re-reads
+    /// it once unless the user edited the title).
+    pub title_rev: u32,
     /// Non-cover images — `file` is the `<key>.k<n>` payload name.
     pub images: Vec<MetaImageRef>,
 }
@@ -4681,6 +5364,20 @@ pub fn save_detected_rotation(rom: &Path, detected: u8) {
     }
 }
 
+/// The game's own N64 accessory choice (`n64::ACC_*`), `None` when it
+/// follows the section default.
+pub fn n64_accessory(rom: &Path) -> Option<u8> {
+    load_meta(rom).and_then(|m| m.n64_accessory)
+}
+
+pub fn save_n64_accessory(rom: &Path, choice: Option<u8>) {
+    let mut doc = load_meta(rom).unwrap_or_default();
+    if doc.n64_accessory != choice {
+        doc.n64_accessory = choice;
+        let _ = save_meta(rom, &doc);
+    }
+}
+
 pub fn clear_locked_crop(rom: &Path) {
     let Some(mut doc) = load_meta(rom) else {
         return;
@@ -4765,7 +5462,7 @@ pub fn gather_image_candidates(query: &str) -> Vec<String> {
         .http_status_as_error(true)
         .build()
         .into();
-    let mut out = image_candidates(&agent, query, 0.72, Duration::from_millis(5000));
+    let mut out = image_candidates(&agent, query, &[0.72], Duration::from_millis(5000));
     out.truncate(24);
     out
 }
@@ -4780,17 +5477,10 @@ pub fn boxart_bytes(query: &str) -> Option<Vec<u8>> {
         .http_status_as_error(true)
         .build()
         .into();
-    let mut photo: Option<Vec<u8>> = None;
-    let mut landscape: Option<Vec<u8>> = None;
-    for img in image_candidates(&agent, query, 0.72, Duration::from_millis(4500)) {
-        match download_classify(&agent, &img, "N64") {
-            Some((b, CoverClass::Good)) => return Some(b),
-            Some((b, CoverClass::Photo)) if photo.is_none() => photo = Some(b),
-            Some((b, CoverClass::Landscape)) if landscape.is_none() => landscape = Some(b),
-            _ => {}
-        }
-    }
-    landscape.or(photo)
+    let aspects: &'static [f32] = &[0.72];
+    let candidates = image_candidates(&agent, query, aspects, Duration::from_millis(4500));
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    pick_cover(&agent, &candidates, aspects, &cancel).map(|(b, _)| b)
 }
 
 /// Download + decode-validate an image URL for the editor (`Add
@@ -4920,6 +5610,74 @@ mod tests {
             .into()
     }
 
+    /// Live end-to-end run of the cover pipeline on a real ROM folder
+    /// (network; temp cache): `AES_ROM_DIR`, `AES_SECTION`,
+    /// `AES_PLATFORM`, `AES_COVER_OUT` (chosen covers saved as PNGs);
+    /// `AES_WEB_ONLY=1` skips libretro to exercise the web fallback.
+    #[test]
+    #[ignore]
+    fn live_cover_pipeline() {
+        let var = |k: &str| std::env::var(k).unwrap_or_default();
+        let (dir, section, platform, out) =
+            (var("AES_ROM_DIR"), var("AES_SECTION"), var("AES_PLATFORM"), var("AES_COVER_OUT"));
+        let web_only = var("AES_WEB_ONLY") == "1";
+        std::fs::create_dir_all(&out).unwrap();
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(8)))
+            .http_status_as_error(true)
+            .build()
+            .into();
+        let index = libretro_index(&agent, &section);
+        println!("index: {:?} names", index.as_ref().map(|i| i.exact.len()));
+        let cancel = AtomicBool::new(false);
+        let mut roms: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                (p.is_file() || var("AES_DIRS") == "1")
+                    && !["dat", "txt", "state1", "eeprom", "pak", "sav", "srm", "ram", "pdf", "png", "jpg"]
+                        .iter()
+                        .any(|x| p.extension().is_some_and(|e| e.to_string_lossy().to_lowercase().starts_with(x)))
+            })
+            .collect();
+        roms.sort();
+        let limit: usize = var("AES_LIMIT").parse().unwrap_or(usize::MAX);
+        for rom in roms.into_iter().take(limit) {
+            let _ = std::fs::remove_file(cover_path(&rom));
+            let stem = rom.file_stem().unwrap().to_string_lossy().into_owned();
+            let (title, cover) = if web_only {
+                let hint = region_of(&stem);
+                let ids = rom_identity_names(&section, &rom, hint);
+                let hint = hint.or_else(|| ids.first().and_then(|n| region_of(n)));
+                let q = ids
+                    .first()
+                    .map(|n| natural_title(n))
+                    .unwrap_or_else(|| natural_title(&clean_rom_stem(&stem)));
+                println!("{stem}: query {q:?} aspects {:?}", cover_aspects(&section, hint));
+                let (c, _) =
+                    web_image_fetch(&agent, &q, &platform, &rom, cover_aspects(&section, hint), &cancel);
+                (Some(q), c)
+            } else {
+                let info = resolve_one(&agent, &section, &platform, index.as_deref(), &rom, &cancel);
+                let hint = region_of(&stem).or_else(|| info.title.as_deref().and_then(region_of));
+                let ids = rom_identity_names(&section, &rom, hint);
+                println!("{stem}: ids {ids:?}");
+                if let Some(idx) = index.as_deref() {
+                    let cands = vec![info.title.clone().unwrap_or_default(), clean_rom_stem(&stem)];
+                    println!("   libretro: {:?}", libretro_candidates(idx, &ids, &cands, hint));
+                }
+                (info.title, info.cover)
+            };
+            println!("   title {title:?} -> cover {cover:?}");
+            if let Some(c) = cover {
+                let img = image::load_from_memory(&std::fs::read(&c).unwrap()).unwrap();
+                let name: String = stem.chars().map(|c| if c.is_alphanumeric() || c == ' ' { c } else { '_' }).collect();
+                img.save(format!("{out}/{section}__{name}.png")).unwrap();
+            }
+        }
+    }
+
     /// PS3 dumps resolve to their own ICON0 art — the flag bug that
     /// inverted `cancel` and silently dropped every cover.
     #[test]
@@ -4973,8 +5731,9 @@ mod tests {
         let rom = dir.join("Game BLES99998");
         std::fs::create_dir_all(&rom).unwrap();
         let cancel = AtomicBool::new(true);
-        assert!(web_image_fetch(&agent(), "Game", "PS3", &rom, "PS3", &cancel).is_none());
-        assert!(download_cover(&agent(), "http://127.0.0.1:1/x.png", &rom, &cancel).is_none());
+        assert!(web_image_fetch(&agent(), "Game", "PS3", &rom, &[0.8], &cancel).0.is_none());
+        let (got, searched) = fetch_cover(&agent(), "PS3", "PS3", None, &rom, None, &cancel);
+        assert!(got.is_none() && !searched);
         assert!(!cover_path(&rom).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5715,6 +6474,336 @@ mod tests {
         let _ = std::fs::remove_file(meta_doc_path(&rom));
         let _ = std::fs::remove_file(meta_path(&enc));
         let _ = std::fs::remove_file(meta_doc_path(&enc));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ----------------------------------------------------------
+    // Auto cover pipeline (exact identity → libretro, box shapes,
+    // one-time re-fetch of old auto covers)
+    // ----------------------------------------------------------
+
+    /// The SMDH short title is often just the series ("The Legend of
+    /// Zelda" for A Link Between Worlds) — that named the card and
+    /// poisoned the cover search. The long title wins when it extends
+    /// the short one.
+    #[test]
+    fn n3ds_long_title_extends_generic_short_title() {
+        let t = |s: &str, l: &str| n3ds_pick_title(s, l);
+        assert_eq!(
+            t("The Legend of Zelda", "The Legend of Zelda\nA Link Between Worlds").as_deref(),
+            Some("The Legend of Zelda: A Link Between Worlds")
+        );
+        assert_eq!(
+            t("KINGDOM HEARTS 3D", "KINGDOM HEARTS 3D\n[Dream Drop Distance]").as_deref(),
+            Some("KINGDOM HEARTS 3D [Dream Drop Distance]")
+        );
+        assert_eq!(
+            t("Majora's Mask 3D", "The Legend of Zelda\nMajora's Mask 3D").as_deref(),
+            Some("The Legend of Zelda: Majora's Mask 3D")
+        );
+        // Identical or unrelated long text (a tagline) keeps the short.
+        assert_eq!(t("Star Fox 64 3D", "Star Fox 64 3D").as_deref(), Some("Star Fox 64 3D"));
+        assert_eq!(t("Pilotwings", "Fly high!").as_deref(), Some("Pilotwings"));
+        assert_eq!(t("", "Only Long Title").as_deref(), Some("Only Long Title"));
+    }
+
+    /// The SMDH long title reaches the card through the real reader.
+    #[test]
+    fn n3ds_reader_returns_long_title() {
+        let dir = std::env::temp_dir().join(format!("aes_test_3ds_long_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ncch = n3ds_ncch_payload(0x00040000000EC300, "The Legend of Zelda", false);
+        // Long title sits right after the 0x80-byte short one.
+        let smdh_at = 0x400;
+        let long_off = smdh_at + 0x08 + N3DS_SMDH_TITLE_ENTRY_SIZE + N3DS_SMDH_SHORT_DESCRIPTION_SIZE;
+        for (i, u) in "The Legend of Zelda\nA Link Between Worlds".encode_utf16().enumerate() {
+            ncch[long_off + i * 2..long_off + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+        }
+        ncch[0x150..0x15A].copy_from_slice(b"CTR-P-BZLE");
+        let rom = dir.join("albw.cxi");
+        std::fs::write(&rom, &ncch).unwrap();
+        assert_eq!(
+            three_ds_read(&rom).1.as_deref(),
+            Some("The Legend of Zelda: A Link Between Worlds")
+        );
+        assert_eq!(n3ds_product_code(&rom).as_deref(), Some("CTR-P-BZLE"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Product code → exact No-Intro name via the bundled serial DB —
+    /// for NCSD (first partition), CIA (first content) and the other
+    /// serial sections.
+    #[test]
+    fn serial_identity_maps_to_no_intro_names() {
+        let dir = std::env::temp_dir().join(format!("aes_test_serial_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ncch = vec![0u8; 0x200];
+        ncch[0x100..0x104].copy_from_slice(b"NCCH");
+        ncch[0x150..0x15A].copy_from_slice(b"CTR-P-ANRE");
+        let mut cci = vec![0u8; 0x200];
+        cci[0x100..0x104].copy_from_slice(b"NCSD");
+        cci[0x120..0x124].copy_from_slice(&1u32.to_le_bytes());
+        cci.extend_from_slice(&ncch);
+        let rom = dir.join("sf64.cci");
+        std::fs::write(&rom, &cci).unwrap();
+        assert_eq!(n3ds_product_code(&rom).as_deref(), Some("CTR-P-ANRE"));
+        let names = rom_identity_names("3DS", &rom, Some(Region::Usa));
+        assert!(names.iter().all(|n| n.starts_with("Star Fox 64 3D (USA)")), "{names:?}");
+        assert!(!names.is_empty());
+
+        // CIA: header 0x2020 + empty cert/ticket/tmd → content at 0x2040.
+        let mut cia = vec![0u8; 0x2040];
+        cia[..4].copy_from_slice(&0x2020u32.to_le_bytes());
+        cia.extend_from_slice(&ncch);
+        let cia_rom = dir.join("sf64.cia");
+        std::fs::write(&cia_rom, &cia).unwrap();
+        assert_eq!(n3ds_product_code(&cia_rom).as_deref(), Some("CTR-P-ANRE"));
+
+        // Region-free serial: the dump's region sorts first.
+        let kirby = serial_names("3DS", "CTR-P-AT3A");
+        assert!(kirby.len() > 1);
+        let mut sorted = kirby.clone();
+        sorted.sort_by_key(|n| (region_of(n) != Some(Region::Europe), lr_is_odd(n)));
+        assert!(sorted[0].starts_with("Kirby - Planet Robobot (Europe)"));
+        assert_eq!(serial_names("3DS", "ctr-p-bzle")[0], "Legend of Zelda, The - A Link Between Worlds (USA) (En,Fr,Es)");
+        assert!(serial_names("N64", "NBKE")[0].starts_with("Banjo-Kazooie (USA)"));
+        assert!(serial_names("GCN", "GZLE").iter().any(|n| n.contains("The Wind Waker (USA")));
+        assert!(serial_names("PSX", "SLUS-00594")[0].starts_with("Metal Gear Solid (USA)"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// N64 game code in all three byte orders.
+    #[test]
+    fn n64_game_code_reads_every_byte_order() {
+        let mut z64 = vec![0u8; 0x40];
+        z64[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        z64[0x3B..0x3F].copy_from_slice(b"NBKE");
+        let v64: Vec<u8> = z64.chunks(2).flat_map(|c| [c[1], c[0]]).collect();
+        let n64: Vec<u8> = z64.chunks(4).flat_map(|c| [c[3], c[2], c[1], c[0]]).collect();
+        for h in [&z64, &v64, &n64] {
+            assert_eq!(n64_game_code_in(h).as_deref(), Some("NBKE"));
+        }
+        assert_eq!(n64_game_code_in(&[0u8; 0x40]), None);
+    }
+
+    fn lr_index(names: &[&str]) -> LrIndex {
+        LrIndex::new(&names.iter().map(|n| n.to_string()).collect::<Vec<_>>())
+    }
+
+    /// Identity beats the ambiguous card title — "The Legend of Zelda"
+    /// is also the NES Virtual Console title in the 3DS listing; the
+    /// dump stem ("0494 - … , The (US)(M3)-decrypted") still matches
+    /// tolerantly; a region-free serial prefers the dump's region.
+    #[test]
+    fn libretro_candidates_prefer_exact_identity() {
+        let idx = lr_index(&[
+            "The Legend of Zelda (USA).png",
+            "Legend of Zelda, The - A Link Between Worlds (Europe) (En,Fr,De,Es,It).png",
+            "Legend of Zelda, The - A Link Between Worlds (USA) (En,Fr,Es).png",
+            "Hoshi no Kirby - Robobo Planet (Japan).png",
+            "Kirby - Planet Robobot (Europe).png",
+            "Kirby - Planet Robobot (USA).png",
+            "Star Fox 64 3D (USA) (En,Fr,Es) (Rev 2).png",
+        ]);
+        let ids = vec!["Legend of Zelda, The - A Link Between Worlds (USA) (En,Fr,Es)".to_string()];
+        let got = libretro_candidates(&idx, &ids, &["The Legend of Zelda".into()], Some(Region::Usa));
+        assert_eq!(got[0], "Legend of Zelda, The - A Link Between Worlds (USA) (En,Fr,Es).png");
+
+        let stem = "0494 - Legend of Zelda - A Link Between Worlds, The (US)(M3)-decrypted";
+        let cands = vec![strip_region(stem).to_string(), clean_rom_stem(stem)];
+        let got = libretro_candidates(&idx, &[], &cands, region_of(stem));
+        assert_eq!(got[0], "Legend of Zelda, The - A Link Between Worlds (USA) (En,Fr,Es).png");
+
+        let ids: Vec<String> = [
+            "Kirby - Planet Robobot (Europe) (En,Fr,De,Es,It)",
+            "Hoshi no Kirby - Robobo Planet (Japan)",
+            "Kirby - Planet Robobot (USA)",
+        ]
+        .map(String::from)
+        .to_vec();
+        let got = libretro_candidates(&idx, &ids, &[], Some(Region::Europe));
+        assert_eq!(got[0], "Kirby - Planet Robobot (Europe).png");
+
+        // Revision-only listing still matches the plain serial name.
+        let got = libretro_candidates(&idx, &["Star Fox 64 3D (USA) (En,Fr,Es)".into()], &[], None);
+        assert_eq!(got[0], "Star Fox 64 3D (USA) (En,Fr,Es) (Rev 2).png");
+    }
+
+    #[test]
+    fn names_normalize_for_matching_and_search() {
+        assert_eq!(
+            lr_base("Legend of Zelda, The - Majora's Mask 3D (Europe) (En,Fr)"),
+            lr_base("The Legend of Zelda Majora's Mask 3D(USA - RF)-decrypted")
+        );
+        assert_eq!(
+            lr_base("Herr der Ringe, Der - Die zwei Tuerme (Germany)"),
+            lr_base("Der Herr der Ringe: Die zwei Tuerme")
+        );
+        assert_eq!(region_of("Foo (USA - RF)-decrypted"), Some(Region::Usa));
+        assert_eq!(region_of("Animaniacs (U) [!]"), Some(Region::Usa));
+        assert_eq!(region_of("Kirby (Europe) (En,Fr)"), Some(Region::Europe));
+        assert_eq!(region_of("Game (M3)"), None);
+        assert_eq!(region_of("Der-Herr-der-Ringe-PAL-GERMAN"), Some(Region::Europe));
+        assert_eq!(
+            clean_rom_stem("0033 - Legend of Zelda - Ocarina of Time 3D, The (US)(M3)-decrypted"),
+            "Legend of Zelda - Ocarina of Time 3D, The (US)(M3)"
+        );
+        assert_eq!(clean_rom_stem("007 - The World Is Not Enough"), "007 - The World Is Not Enough");
+        assert_eq!(
+            natural_title("Legend of Zelda, The - A Link Between Worlds (USA) (En,Fr,Es)"),
+            "The Legend of Zelda: A Link Between Worlds"
+        );
+        assert_eq!(natural_title("Herr der Ringe, Der - Die zwei Turme (Germany)"), "Der Herr der Ringe: Die zwei Turme");
+        assert_eq!(lr_file_stem("Kirby & The Amazing Mirror (USA)"), "Kirby _ The Amazing Mirror (USA)");
+        // A raw-served git symlink names its target.
+        assert_eq!(
+            lr_symlink_target(b"Star Fox 64 3D (USA) (En,Fr,Es) (Rev 2).png").as_deref(),
+            Some("Star Fox 64 3D (USA) (En,Fr,Es) (Rev 2).png")
+        );
+        assert_eq!(lr_symlink_target(b"\x89PNG\r\n\x1a\n\0\0"), None);
+    }
+
+    /// Box-front shapes measured from the libretro scans: 3DS cases are
+    /// wider than tall, NA/PAL N64+SNES landscape, Japanese portrait.
+    /// The old single 0.72 target ranked portrait case photos first
+    /// and classified every real 3DS front "landscape".
+    #[test]
+    fn box_shapes_follow_section_and_region() {
+        let ok = |s: &str, r: Option<Region>, w: f32, h: f32| shape_dist(w, h, cover_aspects(s, r)) <= SHAPE_TOL;
+        assert!(ok("3DS", None, 512.0, 456.0));
+        assert!(!ok("3DS", None, 900.0, 1200.0));
+        assert!(ok("N64", Some(Region::Usa), 512.0, 374.0));
+        assert!(!ok("N64", Some(Region::Usa), 512.0, 700.0));
+        assert!(ok("N64", Some(Region::Japan), 512.0, 700.0));
+        assert!(ok("N64", None, 512.0, 700.0));
+        assert!(ok("SNES", Some(Region::Europe), 512.0, 360.0));
+        assert!(ok("SNES", Some(Region::Japan), 478.0, 864.0));
+        assert!(ok("GBA", Some(Region::Usa), 500.0, 500.0));
+        assert!(ok("PSX", None, 512.0, 512.0));
+        assert!(ok("PSP", None, 512.0, 880.0));
+        assert!(ok("WII", None, 457.0, 640.0));
+        assert!(!ok("WII", None, 900.0, 640.0));
+    }
+
+    /// The owner's wrong 3DS auto covers (case photos on a table, a
+    /// special-edition bundle, cropped key art) are no longer `Good`;
+    /// clean fronts are. The pictures are real box art and shop photos,
+    /// so they stay out of the repository: they live in
+    /// `%LOCALAPPDATA%\AES_Testdata\covers` (or `AES_COVER_FIXTURES`),
+    /// and the test skips without them.
+    #[test]
+    fn classifier_rejects_3ds_photos_and_accepts_fronts() {
+        let dir = std::env::var_os("AES_COVER_FIXTURES")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("AES_Testdata").join("covers")));
+        let Some(dir) = dir.filter(|d| d.join("3ds_front_kirby.jpg").is_file()) else {
+            eprintln!("cover fixtures not found, skipped");
+            return;
+        };
+        let class = |file: &str| {
+            let bytes = std::fs::read(dir.join(file)).unwrap();
+            classify_bytes(bytes, cover_aspects("3DS", Some(Region::Usa))).map(|x| x.1)
+        };
+        for file in [
+            "3ds_photo_albw.jpg",
+            "3ds_photo_sf64.jpg",
+            "3ds_art_kh3d.jpg",
+            "3ds_bundle_mm3d.jpg",
+        ] {
+            assert_ne!(class(file), Some(CoverClass::Good), "{file}");
+        }
+        for file in ["3ds_front_kirby.jpg", "3ds_front_albw.jpg"] {
+            assert_eq!(class(file), Some(CoverClass::Good), "{file}");
+        }
+    }
+
+    /// The trim only cuts padding that surrounds the art: a one-sided
+    /// white band (the 3DS side banner) stays part of the cover.
+    #[test]
+    fn trim_keeps_one_sided_banner() {
+        let mut img = image::RgbaImage::from_pixel(300, 260, image::Rgba([40, 80, 160, 255]));
+        for y in 0..260 {
+            for x in 260..300 {
+                img.put_pixel(x, y, image::Rgba([255, 255, 255, 255]));
+            }
+        }
+        assert!(trim_borders(&img).0.is_none());
+        // Centered letterbox padding is still cut.
+        let mut pad = image::RgbaImage::from_pixel(300, 260, image::Rgba([255, 255, 255, 255]));
+        for y in 0..260 {
+            for x in 40..260 {
+                pad.put_pixel(x, y, image::Rgba([40, 80, 160, 255]));
+            }
+        }
+        assert_eq!(trim_borders(&pad).0.map(|t| t.width()), Some(220));
+    }
+
+    /// Old auto covers are re-fetched once (never manual picks), and an
+    /// unfinished re-fetch keeps the old file without stamping it.
+    #[test]
+    fn old_auto_covers_refetch_once_manual_never() {
+        let dir = std::env::temp_dir().join(format!("aes_test_cover_rev_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = {
+            let mut b = Vec::new();
+            image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(200, 280, image::Rgba([9, 99, 199, 255])))
+                .write_to(&mut std::io::Cursor::new(&mut b), image::ImageFormat::Png)
+                .unwrap();
+            b
+        };
+        let cancel = AtomicBool::new(true); // offline: no fetch may run
+        let run = |name: &str, doc: Option<RomMetaDoc>| {
+            let rom = dir.join(name);
+            std::fs::write(&rom, b"rom").unwrap();
+            save_cover(&rom, &png).unwrap();
+            if let Some(d) = doc {
+                save_meta(&rom, &d).unwrap();
+            }
+            let info = resolve_one(&agent(), "N64", "Nintendo 64", None, &rom, &cancel);
+            (rom, info)
+        };
+        // Manual pick (explicit marker, or a legacy editor save).
+        for (n, d) in [
+            ("manual.z64", RomMetaDoc { cover_manual: true, ..Default::default() }),
+            ("legacy_edit.z64", RomMetaDoc { user_edited: true, ..Default::default() }),
+            ("current.z64", RomMetaDoc { cover_rev: COVER_REV, ..Default::default() }),
+        ] {
+            let (rom, info) = run(n, Some(d));
+            assert_eq!(info.cover.as_deref(), Some(cover_path(&rom).as_path()), "{n}");
+            assert!(!info.cover_replaced, "{n}");
+        }
+        // Legacy auto cover: due for the re-fetch; the canceled run keeps
+        // the old file and leaves the stamp at 0 so it retries.
+        let (rom, info) = run("legacy_auto.z64", None);
+        assert_eq!(info.cover.as_deref(), Some(cover_path(&rom).as_path()));
+        assert!(!info.cover_replaced);
+        assert_eq!(load_meta(&rom).map_or(0, |d| d.cover_rev), 0);
+        assert!(cover_is_manual(&RomMetaDoc { user_edited: true, ..Default::default() }));
+        assert!(!cover_is_manual(&RomMetaDoc { user_edited: true, cover_rev: COVER_REV, ..Default::default() }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stale short auto title is re-read once (the long title wins);
+    /// a user-edited title never is.
+    #[test]
+    fn stale_3ds_auto_title_rereads_once() {
+        let dir = std::env::temp_dir().join(format!("aes_test_3ds_rev_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ncch = n3ds_ncch_payload(0x00040000000EC300, "The Legend of Zelda", false);
+        let long_off = 0x400 + 0x08 + N3DS_SMDH_TITLE_ENTRY_SIZE + N3DS_SMDH_SHORT_DESCRIPTION_SIZE;
+        for (i, u) in "The Legend of Zelda\nA Link Between Worlds".encode_utf16().enumerate() {
+            ncch[long_off + i * 2..long_off + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+        }
+        let cancel = AtomicBool::new(true);
+        for (name, edited) in [("auto.cxi", false), ("edited.cxi", true)] {
+            let rom = dir.join(name);
+            std::fs::write(&rom, &ncch).unwrap();
+            save_cached_title(&rom, "The Legend of Zelda");
+            save_meta(&rom, &RomMetaDoc { user_edited: edited, ..Default::default() }).unwrap();
+            let info = resolve_one(&agent(), "3DS", "Nintendo 3DS", None, &rom, &cancel);
+            let want = if edited { "The Legend of Zelda" } else { "The Legend of Zelda: A Link Between Worlds" };
+            assert_eq!(info.title.as_deref(), Some(want), "{name}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

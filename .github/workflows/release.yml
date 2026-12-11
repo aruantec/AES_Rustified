@@ -52,16 +52,23 @@ jobs:
         with:
           ref: ${{ steps.resolve.outputs.sha }}
 
-      # The tag is the single version input — stamp it into the
-      # package so CARGO_PKG_VERSION (footer + updater) reports the
-      # release being built. Cargo.lock gets the same edit: the
-      # --locked build rejects a stale root-version entry.
+      # The tag is the single version input. The app reports it through
+      # AES_VERSION (updater::current_version: footer + updater). Cargo
+      # only accepts MAJOR.MINOR.PATCH[-pre] package versions, so only a
+      # tag in that shape is also stamped into the package; Cargo.lock
+      # gets the same edit (the --locked build rejects a stale
+      # root-version entry). Other shapes (v1.1b, v1.1b-Beta1) leave
+      # both files as they are.
       - name: Stamp version from tag
         shell: bash
         run: |
           VER="${RELEASE_TAG#v}"
-          sed -i "0,/^version = .*/s//version = \"$VER\"/" Cargo.toml
-          sed -i "/name = \"aes_rustified\"/{n;s/^version = .*/version = \"$VER\"/}" Cargo.lock
+          VER="${VER#.}"
+          echo "AES_VERSION=$VER" >> "$GITHUB_ENV"
+          if [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            sed -i "0,/^version = .*/s//version = \"$VER\"/" Cargo.toml
+            sed -i "/name = \"aes_rustified\"/{n;s/^version = .*/version = \"$VER\"/}" Cargo.lock
+          fi
 
       - uses: dtolnay/rust-toolchain@stable
 

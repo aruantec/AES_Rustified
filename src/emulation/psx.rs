@@ -581,11 +581,38 @@ pub struct Gamepad {
     /// Connected-pad count on the previous pump — a pad that vanishes
     /// without a Disconnected event (Bluetooth drop) still notes.
     last_count: usize,
+    rumble: Rumble,
 }
+
+/// Force feedback on every connected pad that has it (gilrs `ff`: XInput
+/// / Windows.Gaming.Input on Windows, evdev FF_RUMBLE on Linux). The
+/// effect plays for `RUMBLE_HOLD_MS` from its last refresh and ends by
+/// itself: a host that stops driving it (a hidden view, a stalled UI)
+/// can't leave a pad vibrating.
+#[derive(Default)]
+struct Rumble {
+    effect: Option<gilrs::ff::Effect>,
+    pads: Vec<gilrs::GamepadId>,
+    gain: f32,
+    refreshed: Option<Instant>,
+}
+
+const RUMBLE_HOLD_MS: u32 = 300;
+/// Re-arm the hold this often while vibrating.
+const RUMBLE_REFRESH: Duration = Duration::from_millis(100);
 
 impl Default for Gamepad {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for Gamepad {
+    /// The force-feedback thread applies a stop on its next tick (50 ms):
+    /// wait for it when the pads were vibrating, or a pad could keep
+    /// its last level after the app exits.
+    fn drop(&mut self) {
+        self.stop_rumble_and_wait();
     }
 }
 
@@ -600,7 +627,93 @@ impl Gamepad {
             pressed: HashSet::new(),
             unknown: HashSet::new(),
             last_count,
+            rumble: Rumble::default(),
         }
+    }
+
+    /// Vibrate the pads at `strength` (0..1; 0 = stop). Call every UI
+    /// frame while it should go on — it stops `RUMBLE_HOLD_MS` after the
+    /// last call by itself.
+    pub fn set_rumble(&mut self, strength: f32) {
+        let strength = if strength.is_finite() { strength.clamp(0.0, 1.0) } else { 0.0 };
+        if strength <= 0.0 {
+            self.stop_rumble();
+            return;
+        }
+        let Some(g) = self.gilrs.as_mut() else {
+            return;
+        };
+        let pads: Vec<gilrs::GamepadId> =
+            g.gamepads().filter(|(_, p)| p.is_ff_supported()).map(|(id, _)| id).collect();
+        if pads.is_empty() {
+            self.stop_rumble();
+            return;
+        }
+        let r = &mut self.rumble;
+        if r.effect.is_none() || r.pads != pads {
+            use gilrs::ff::{BaseEffect, BaseEffectType, EffectBuilder, Repeat, Replay, Ticks};
+            if let Some(old) = r.effect.take() {
+                let _ = old.stop();
+            }
+            let hold = Ticks::from_ms(RUMBLE_HOLD_MS);
+            let replay = Replay { play_for: hold, ..Default::default() };
+            // One motor on the N64; on a two-motor pad the heavy one
+            // carries it and the light one adds a little buzz.
+            r.effect = EffectBuilder::new()
+                .add_effect(BaseEffect {
+                    kind: BaseEffectType::Strong { magnitude: u16::MAX },
+                    scheduling: replay,
+                    ..Default::default()
+                })
+                .add_effect(BaseEffect {
+                    kind: BaseEffectType::Weak { magnitude: u16::MAX / 3 },
+                    scheduling: replay,
+                    ..Default::default()
+                })
+                .gamepads(&pads)
+                .repeat(Repeat::For(hold))
+                .gain(strength)
+                .finish(g)
+                .ok();
+            r.pads = pads;
+            r.gain = strength;
+            r.refreshed = None;
+        }
+        let Some(fx) = &r.effect else {
+            return;
+        };
+        if (strength - r.gain).abs() > 0.02 {
+            let _ = fx.set_gain(strength);
+            r.gain = strength;
+        }
+        if r.refreshed.is_none_or(|t| t.elapsed() >= RUMBLE_REFRESH) {
+            let _ = fx.play();
+            r.refreshed = Some(Instant::now());
+        }
+    }
+
+    /// Stop vibrating now.
+    pub fn stop_rumble(&mut self) {
+        if let Some(fx) = self.rumble.effect.take() {
+            let _ = fx.stop();
+        }
+        self.rumble.refreshed = None;
+        self.rumble.pads.clear();
+    }
+
+    /// Stop, and when the pads were vibrating give the force-feedback
+    /// thread time to apply it (it ticks every 50 ms) — for the app's
+    /// exit, which would otherwise end that thread first.
+    pub fn stop_rumble_and_wait(&mut self) {
+        if self.rumbling() {
+            self.stop_rumble();
+            std::thread::sleep(Duration::from_millis(120));
+        }
+    }
+
+    /// The pads are being told to vibrate.
+    pub fn rumbling(&self) -> bool {
+        self.rumble.effect.is_some()
     }
 
     /// Pump gilrs events — REQUIRED for `is_pressed` freshness — and
@@ -1183,6 +1296,30 @@ pub(crate) fn publish_frame(
     scratch.clear();
     scratch.resize(w * h * 4, 0);
     let dst: &mut [u32] = bytemuck::cast_slice_mut(scratch);
+    let convert = |dst: &mut [u32], fb: &[u32]| convert_pixels(dst, fb, adjust, bright, sat, tint);
+    // Upscaled pictures (the 3DS at 4x: ~3 Mpx) on a few threads.
+    if dst.len() >= 1 << 20 {
+        let parts = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4);
+        let per = dst.len().div_ceil(parts);
+        std::thread::scope(|s| {
+            for (d, f) in dst.chunks_mut(per).zip(fb.chunks(per)) {
+                s.spawn(move || convert(d, f));
+            }
+        });
+    } else {
+        convert(dst, fb);
+    }
+    let mut slot = frames.lock().unwrap_or_else(|p| p.into_inner());
+    slot.w = w;
+    slot.h = h;
+    slot.aspect = aspect;
+    std::mem::swap(scratch, &mut slot.rgba);
+    slot.seq += 1;
+}
+
+/// 0x00RRGGBB -> RGBA (red low), with the brightness / saturation / tint
+/// adjustment when `adjust`.
+fn convert_pixels(dst: &mut [u32], fb: &[u32], adjust: bool, bright: f32, sat: f32, tint: u32) {
     for (d, &p) in dst.iter_mut().zip(fb.iter()) {
         let r = ((p >> 16) & 0xFF) as f32;
         let g = ((p >> 8) & 0xFF) as f32;
@@ -1201,12 +1338,6 @@ pub(crate) fn publish_frame(
                 | 0xFF00_0000
         };
     }
-    let mut slot = frames.lock().unwrap_or_else(|p| p.into_inner());
-    slot.w = w;
-    slot.h = h;
-    slot.aspect = aspect;
-    std::mem::swap(scratch, &mut slot.rgba);
-    slot.seq += 1;
 }
 
 /// Samples dropped by the callback hitting an empty queue (diag).
@@ -1240,6 +1371,9 @@ pub(crate) fn start_audio(queue: AudioQueue, src_rate: f64) -> Option<cpal::Stre
     }
     let base = src_rate / rate as f64;
     let target = src_rate / 10.0;
+    // `AES_MUTE_AUDIO`: play silence but consume the queue as usual
+    // (timing / underrun measurements without sound).
+    let gain = if std::env::var_os("AES_MUTE_AUDIO").is_some() { 0.0 } else { 1.0 };
     let mut pos = 0.0f64;
     let mut cur = (0i16, 0i16);
     let mut next = (0i16, 0i16);
@@ -1258,7 +1392,7 @@ pub(crate) fn start_audio(queue: AudioQueue, src_rate: f64) -> Option<cpal::Stre
         let t = pos as f32;
         let l = cur.0 as f32 + (next.0 as f32 - cur.0 as f32) * t;
         let r = cur.1 as f32 + (next.1 as f32 - cur.1 as f32) * t;
-        (l / 32768.0, r / 32768.0)
+        (gain * l / 32768.0, gain * r / 32768.0)
     };
     let err = |e| xenia::session_log(&format!("psx audio error: {e}"));
     let stream = match cfg.sample_format() {

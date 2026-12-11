@@ -80,6 +80,10 @@ use crate::emulation::xenia_cfg;
 /// a dead relaunch can hide in — launch() early-returns, spawn
 /// errors, worker transitions — leave no trace otherwise.
 pub fn session_log(msg: &str) {
+    // Tests never write the user's session.log.
+    if cfg!(test) {
+        return;
+    }
     let Some(root) = crate::settings::data_root() else {
         return;
     };

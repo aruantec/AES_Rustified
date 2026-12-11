@@ -11,14 +11,16 @@ AES Oxide is a **multi-system emulator and multimedia player** in one app:
 
 - **Built-in emulation** — its own emulator cores run inside the app, written from public hardware
   documentation: PlayStation (AruanPSX), Capcom CPS-1/2/3 arcade boards (AruanCPSX), and NES,
-  Super Nintendo with its cartridge coprocessors, Nintendo 64 and Game Boy Advance (AruanNEX).
-  Games run in-process with save states, battery saves and debug tools. No console BIOS dumps
-  are needed: the PlayStation boots with **AES-PSX**, our own BIOS written from public hardware
-  documentation (AruanBX), and the GBA core brings its own BIOS functions.
+  Super Nintendo with its cartridge coprocessors, Nintendo 64, Game Boy Advance and Nintendo 3DS
+  (AruanNEX). Games run in-process with save states, battery saves and debug tools; the 3DS and
+  Nintendo 64 draw on your graphics card at up to 4x resolution. No console BIOS dumps or system
+  files are needed: the PlayStation boots with **AES-PSX**, our own BIOS written from public
+  hardware documentation (AruanBX), the GBA core brings its own BIOS functions, and the 3DS core
+  runs the console's system services itself.
 - **More systems through external emulators** — Xbox and Xbox 360, Dreamcast, PS2, PS3, PS4,
-  GameCube, Wii, Wii U and Switch, plus RetroArch for Genesis, 3DS, PSP, Saturn and
-  MAME arcade: each launches in its emulator and is captured into the same view, with managed
-  downloads and per-game settings.
+  GameCube, Wii, Wii U and Switch, plus RetroArch for Genesis, PSP, Saturn and MAME arcade (and
+  as the fallback for games a built-in core can't run): each launches in its emulator and is
+  captured into the same view, with managed downloads and per-game settings.
 - **A game library** — section strips and cover grids, metadata and box-art lookup, per-game
   configuration.
 - **A music and media player** — a cover-flow carousel and card grids for the music library, local
@@ -123,6 +125,7 @@ to RetroArch (install the matching RetroArch core from the section card).
 | NES | AruanNEX | Nothing |
 | SNES | AruanNEX | Nothing for most games; see coprocessor firmware below |
 | N64 | AruanNEX | Nothing — the console's boot ROM is not needed. Saves (EEPROM, SRAM, FlashRAM, Controller Pak) live in `Emulators\N64\AruanNEX\saves`; save files from another emulator that sit next to the ROM under the same name (`.eep`/`.eeprom`, `.sra`/`.ram`, `.fla`, `.mpk`/`.pak`) are imported on the first launch |
+| 3DS | AruanNEX | Decrypted games (`.3ds`/`.cci`, `.cxi`, `.cia`, `.3dsx`) — no system files, firmware or console keys. Saves live in `Emulators\3DS\AruanNEX\saves` |
 | GBA | AruanNEX | Nothing — no BIOS dump is needed. Saves (SRAM, Flash, EEPROM) live in `Emulators\GBA\AruanNEX\saves` and are detected automatically; a `.sav` file next to the ROM under the same name is imported on the first launch. The cartridge clock (e.g. Pokémon Ruby / Sapphire) follows your PC's local time |
 
 **SNES coprocessor firmware.** A few SNES cartridge chips contain a program ROM of their own.
@@ -145,6 +148,8 @@ separate file. SuperFX, SA-1, S-DD1, SPC7110, OBC1 and S-RTC games need no firmw
 
 In-game keys for the built-in cores: `F5` save state, `F7` load state, `F6` next slot,
 `F9` debug dump (written to `%TEMP%`), `Ctrl+R` reset (NES / SNES / N64 / GBA).
+Right-click the game picture in any section for its options, including **Shader** to switch the
+capture shader while playing.
 
 GBA controls: `X` / `Z` (or the gamepad's East / South buttons) = A / B, `Q` / `W` = L / R,
 `Enter` / `Backspace` = Start / Select, arrow keys or the d-pad to move.
@@ -156,9 +161,32 @@ the gamepad's d-pad is the D-pad.
 
 N64 picture options (right-click the game): **Internal Resolution** draws a sharper copy of every
 frame for the screen while the game's own framebuffer stays at native resolution, so effects that
-read it back keep working. **Auto** (the default) picks the highest scale (up to 4x) that keeps the
-game at full speed on your PC and steps down when a scene gets heavy; 1x–4x fix the scale; **VI Filters** off drops the console's anti-alias/de-dither blur for
-a crisper image.
+read it back keep working. The copy is drawn on your graphics card, so higher scales cost little;
+without a usable graphics card the CPU draws it. **Auto** (the default) picks the highest scale
+(up to 4x) that keeps the game at full speed on your PC and steps down when a scene gets heavy;
+1x–4x fix the scale; **VI Filters** off drops the console's anti-alias/de-dither blur for a
+crisper image.
+
+N64 accessories (right-click the game → **Accessory**, saved per game; the section default is in
+the Rendering panel): **Auto** plugs in the Rumble Pak, or the Controller Pak when the game saves
+to one (no save chip on the cartridge, or your Controller Pak already holds saves);
+**Controller Pak**, **Rumble Pak** and **None** pick one. The Rumble Pak vibrates your gamepad
+(on/off and strength in the Rendering panel; Xbox-style pads on Windows). Controller Pak saves
+are kept when you switch. Some games only look for a pak at start-up or in their options menu —
+reset the game after switching if it doesn't notice.
+
+3DS controls: the arrow keys or the gamepad's d-pad = D-pad, the left stick = circle pad;
+`X` / `Z` / `S` / `A` (or the gamepad's East / South / North / West buttons) = A / B / X / Y,
+`Q` / `W` = L / R, `Enter` / `Backspace` = Start / Select. The mouse is the stylus: hold the left
+button on the touch screen (a double click there is a tap for the game, not fullscreen).
+
+3DS options (right-click the game): **Screen Layout** (Top / Bottom, Large + Small Screen, Single
+Screen, Side by Side, plus **Swap Screens** — one choice for every 3DS game, RetroArch included) and
+**Internal Resolution** (Auto, the default, or 1x–4x). The 3DS draws on your graphics card; the
+shaders it needs are compiled in the background and remembered per game
+(`Emulators\3DS\AruanNEX\gpu_cache`), so a game doesn't stutter on effects it has shown before.
+The first start of a game after a graphics-driver update can take a few seconds longer while
+they're prepared.
 
 ## Build
 

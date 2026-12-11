@@ -609,6 +609,11 @@ impl Carousel {
 
     /// An online-fetched cover landed for `path` — swap the item's
     /// cover source so the decode pool picks the new file up.
+    /// The cover source an item currently shows.
+    pub fn cover_of(&self, path: &Path) -> Option<&CoverSrc> {
+        self.index_of(path).map(|i| &self.items[i].cover)
+    }
+
     pub fn set_cover(&mut self, path: &Path, src: CoverSrc) {
         if let Some(i) = self.index_of(path) {
             self.items[i].cover = src;
@@ -1657,11 +1662,15 @@ impl Carousel {
         if let Some(t) = row.cover_tex(ctx, &item.cover) {
             return t;
         }
-        if row.cover_failed(&item.cover) {
-            if let Some(fb) = &item.fallback {
+        if let Some(fb) = &item.fallback {
+            if row.cover_failed(&item.cover) {
                 if let Some(t) = row.cover_tex(ctx, fb) {
                     return t;
                 }
+            } else if let Some(t) = row.cached_tex(fb) {
+                // Own cover still decoding: the fallback art it had
+                // before stays up instead of flashing the placeholder.
+                return t;
             }
         }
         row.placeholder_tex(ctx)
@@ -2428,8 +2437,13 @@ impl Carousel {
             // Same rule as the paint side — a slider that doesn't fit
             // isn't there, for hit-testing either.
             .filter(|r| rect.contains_rect(*r));
+        let layer = ui.layer_id();
         let scroll_in = pointer
-            .map(|p| rect.contains(p) && !slider_rect.map(|r| r.contains(p)).unwrap_or(false))
+            .map(|p| {
+                rect.contains(p)
+                    && !slider_rect.map(|r| r.contains(p)).unwrap_or(false)
+                    && crate::input_gate::pointer_free(&ctx, layer, p)
+            })
             .unwrap_or(false);
         let scroll_delta = if scroll_in {
             ctx.input(|i| i.smooth_scroll_delta)

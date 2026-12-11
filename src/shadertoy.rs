@@ -36,7 +36,7 @@ const TERTIARY: [f32; 3] = [0.060, 0.090, 0.220];
 
 /// The shipped collection — `(name, source)`; the name is the .frag's
 /// file stem, matching `ShaderItem.Name` in the settings ComboBox.
-const EMBEDDED: &[(&str, &str)] = &[
+pub(crate) const EMBEDDED: &[(&str, &str)] = &[
     ("AnimatedBackground", include_str!("../shaders/shadertoys/AnimatedBackground.frag")),
     ("AnimatedWaves", include_str!("../shaders/shadertoys/AnimatedWaves.frag")),
     ("Atom", include_str!("../shaders/shadertoys/Atom.frag")),
@@ -871,7 +871,7 @@ impl Shadertoy {
         let mut kicked = false;
         for i in 0..=self.order.len() {
             let n = if i == 0 {
-                "AnimatedBackground"
+                crate::settings::DEFAULT_SHADERTOY
             } else {
                 self.order[i - 1].as_str()
             };

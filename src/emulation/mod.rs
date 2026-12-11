@@ -15,9 +15,11 @@ pub mod cps;
 pub mod n64;
 pub mod nes;
 pub mod gba;
+pub mod n3ds;
 pub mod snes;
 pub mod psx;
 pub mod psx_gpu;
+pub mod retro_layout;
 pub mod rom_editor;
 pub mod rpcs3_overlay;
 pub mod rpcs3_patch;
@@ -315,21 +317,22 @@ fn handler_kind(handler: Option<&str>) -> Option<xenia::Kind> {
 /// the embedded AruanPSX core; the card's "Set default" button is
 /// how a different handler takes over.
 fn fallback_handler(key: &str) -> Option<&'static str> {
+    // A built-in core is always the default until the user picks an
+    // external emulator (`default_handlers`).
+    if let Some((h, _)) = embedded_handler(key) {
+        return Some(h);
+    }
     Some(match key {
         XENIA_SECTION => XENIA_HANDLER,
         DC_SECTION => FLYCAST_HANDLER,
         XBOX_SECTION => XEMU_HANDLER,
         PS3_SECTION => RPCS3_HANDLER,
         PS4_SECTION => SHADPS4_HANDLER,
-        PSX_SECTION => ARUANPSX_HANDLER,
-        FBN_SECTION => ARUANCPSX_HANDLER,
-        NES_SECTION | SNES_SECTION | N64_SECTION | GBA_SECTION => ARUANNEX_HANDLER,
         PS2_SECTION => PCSX2_HANDLER,
         GCN_SECTION | WII_SECTION => DOLPHIN_HANDLER,
         WIIU_SECTION => CEMU_HANDLER,
         SWITCH_SECTION => EDEN_HANDLER,
-        THREE_DS_SECTION
-        | GENESIS_SECTION
+        GENESIS_SECTION
         | PSP_SECTION
         | SATURN_SECTION
         | ARCADE_SECTION => RETROARCH_HANDLER,
@@ -376,8 +379,19 @@ fn embedded_handler(key: &str) -> Option<(&'static str, &'static str)> {
     match key {
         PSX_SECTION => Some((ARUANPSX_HANDLER, "AruanPSX")),
         FBN_SECTION => Some((ARUANCPSX_HANDLER, "AruanCPSX")),
-        NES_SECTION | SNES_SECTION | N64_SECTION | GBA_SECTION => Some((ARUANNEX_HANDLER, "AruanNEX")),
+        NES_SECTION | SNES_SECTION | N64_SECTION | GBA_SECTION | THREE_DS_SECTION => Some((ARUANNEX_HANDLER, "AruanNEX")),
         _ => None,
+    }
+}
+
+/// The cache-clear status line — it describes the refetch, so it goes
+/// away when the refetch is done (it used to stay up until a launch or
+/// another notice replaced it).
+const REFETCH_NOTICE: &str = "Section cache cleared — refetching…";
+
+fn clear_finished_refetch(notice: &mut Option<String>, idle: bool) {
+    if idle && notice.as_deref() == Some(REFETCH_NOTICE) {
+        *notice = None;
     }
 }
 
@@ -436,6 +450,7 @@ state_slots!(nes::Session);
 state_slots!(snes::Session);
 state_slots!(gba::Session);
 state_slots!(n64::Session);
+state_slots!(n3ds::Session);
 
 /// A running session — an external emulator process captured via
 /// WGC (Windows) or the nested compositor, or the embedded AruanPSX
@@ -448,6 +463,7 @@ pub enum Session {
     Nes(nes::Session),
     Snes(snes::Session),
     Gba(gba::Session),
+    N3ds(n3ds::Session),
     N64(n64::Session),
 }
 
@@ -461,6 +477,7 @@ impl Session {
             Self::N64(s) => &s.game,
             Self::Snes(s) => &s.game,
             Self::Gba(s) => &s.game,
+            Self::N3ds(s) => &s.game,
         }
     }
 
@@ -473,6 +490,7 @@ impl Session {
             Self::N64(s) => s.status(),
             Self::Snes(s) => s.status(),
             Self::Gba(s) => s.status(),
+            Self::N3ds(s) => s.status(),
         }
     }
 
@@ -485,6 +503,7 @@ impl Session {
             Self::N64(s) => s.frames(),
             Self::Snes(s) => s.frames(),
             Self::Gba(s) => s.frames(),
+            Self::N3ds(s) => s.frames(),
         }
     }
 
@@ -497,6 +516,7 @@ impl Session {
             Self::N64(s) => s.gpu_state(),
             Self::Snes(s) => s.gpu_state(),
             Self::Gba(s) => s.gpu_state(),
+            Self::N3ds(s) => s.gpu_state(),
         }
     }
 
@@ -509,6 +529,7 @@ impl Session {
             Self::N64(s) => s.render(),
             Self::Snes(s) => s.render(),
             Self::Gba(s) => s.render(),
+            Self::N3ds(s) => s.render(),
         }
     }
 
@@ -521,6 +542,7 @@ impl Session {
             Self::N64(s) => s.stop(),
             Self::Snes(s) => s.stop(),
             Self::Gba(s) => s.stop(),
+            Self::N3ds(s) => s.stop(),
         }
     }
 
@@ -533,6 +555,7 @@ impl Session {
             Self::N64(s) => s.set_paused(on),
             Self::Snes(s) => s.set_paused(on),
             Self::Gba(s) => s.set_paused(on),
+            Self::N3ds(s) => s.set_paused(on),
         }
     }
 
@@ -545,6 +568,7 @@ impl Session {
             Self::N64(s) => s.is_paused(),
             Self::Snes(s) => s.is_paused(),
             Self::Gba(s) => s.is_paused(),
+            Self::N3ds(s) => s.is_paused(),
         }
     }
 
@@ -559,14 +583,16 @@ impl Session {
             Self::External(_) => None,
             Self::Psx(s) => Some(("AruanPSX", s.hw_active())),
             Self::Cps(_) => Some(("AruanCPSX", false)),
-            Self::Nes(_) | Self::Snes(_) | Self::N64(_) | Self::Gba(_) => Some(("AruanNEX", false)),
+            Self::N3ds(s) => Some(("AruanNEX", s.gpu_active())),
+            Self::N64(s) => Some(("AruanNEX", s.gpu_active())),
+            Self::Nes(_) | Self::Snes(_) | Self::Gba(_) => Some(("AruanNEX", false)),
         }
     }
 
     pub fn embedded(&self) -> bool {
         match self {
             Self::External(s) => s.embedded(),
-            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::N64(_) => true,
+            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::N3ds(_) | Self::N64(_) => true,
         }
     }
 
@@ -575,6 +601,7 @@ impl Session {
     pub fn load_error(&self) -> Option<String> {
         match self {
             Self::N64(s) => s.load_error(),
+            Self::N3ds(s) => s.load_error(),
             _ => None,
         }
     }
@@ -585,6 +612,7 @@ impl Session {
     fn game_loaded(&self) -> bool {
         match self {
             Self::N64(s) => s.loaded(),
+            Self::N3ds(s) => s.loaded(),
             _ => true,
         }
     }
@@ -598,6 +626,7 @@ impl Session {
             Self::N64(s) => s.finished(),
             Self::Snes(s) => s.finished(),
             Self::Gba(s) => s.finished(),
+            Self::N3ds(s) => s.finished(),
         }
     }
 
@@ -606,7 +635,7 @@ impl Session {
     pub fn external(&self) -> Option<&xenia::Session> {
         match self {
             Self::External(s) => Some(s),
-            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::N64(_) => None,
+            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::N3ds(_) | Self::N64(_) => None,
         }
     }
 
@@ -620,6 +649,7 @@ impl Session {
             Self::N64(s) => Some(s),
             Self::Snes(s) => Some(s),
             Self::Gba(s) => Some(s),
+            Self::N3ds(s) => Some(s),
             Self::External(_) => None,
         }
     }
@@ -655,7 +685,7 @@ impl Session {
     pub fn send_activation(&self) -> usize {
         match self {
             Self::External(s) => s.send_activation(),
-            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::N64(_) => 0,
+            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::N3ds(_) | Self::N64(_) => 0,
         }
     }
 }
@@ -759,6 +789,50 @@ fn console_art(art_dir: Option<&Path>, key: &str) -> Vec<library::CoverSrc> {
 
 /// The section tile's catalog key — stored in the synthetic
 /// `emu:<key>` dir so strip reordering can't break key↔tile mapping.
+/// The running 3DS game's layout options: (the core's option spelling, the
+/// game's RetroArch options file, the core-wide one). None outside the
+/// 3DS section, for embedded sessions and for cores without a layout
+/// option (Panda3DS).
+fn three_ds_layout_target(
+    emu: &EmuView,
+    cfg: &settings::Emulation,
+) -> Option<(retro_layout::CoreLayout, PathBuf, PathBuf)> {
+    if emu.loaded_key.as_deref() != Some(THREE_DS_SECTION) {
+        return None;
+    }
+    let session = emu.session.as_ref()?;
+    session.external()?;
+    let section = libretro::Section::ThreeDs;
+    let core = libretro::resolve_core(section, selected_core_id(cfg, section))?;
+    let layout = retro_layout::for_core(&core.id)?;
+    let frontend = emu_dl::retroarch_dir()?;
+    Some((
+        layout,
+        retro_layout::game_opt_path(&frontend, layout.config_dir, session.game()),
+        retro_layout::core_opt_path(&frontend, layout.config_dir),
+    ))
+}
+
+/// Write the section-wide 3DS layout into a game's RetroArch core
+/// options (selected core). None when written or when the core has no
+/// layout option; Some(error) otherwise.
+fn apply_3ds_layout(cfg: &settings::Emulation, game: &Path) -> Option<String> {
+    let section = libretro::Section::ThreeDs;
+    let core = libretro::resolve_core(section, selected_core_id(cfg, section))?;
+    let layout = retro_layout::for_core(&core.id)?;
+    let frontend = emu_dl::retroarch_dir()?;
+    let (l, sw) = n3ds::unpack_layout(cfg.three_ds_layout);
+    retro_layout::write(
+        &layout,
+        &retro_layout::game_opt_path(&frontend, layout.config_dir, game),
+        &retro_layout::core_opt_path(&frontend, layout.config_dir),
+        l,
+        sw,
+    )
+    .err()
+    .map(|e| e.to_string())
+}
+
 /// A section's render options as the panel shows them: its own picture
 /// settings, with the app-wide stats overlay options (a section switch
 /// must not turn the overlay off).
@@ -1026,6 +1100,9 @@ pub struct EmuView {
     /// session layer over the carousel (0.3s like Lacrima's
     /// DoubleTransition).
     pub cap_t: f32,
+    /// When the section tiles' cover stacks refresh next after covers
+    /// landed (`drain_meta`, throttled to `SECTION_COVER_EVERY`).
+    section_covers_due: Option<std::time::Instant>,
     /// egui texture captured frames upload into.
     pub frame_tex: Option<egui::TextureHandle>,
     /// The producer's display-aspect hint for the current frame
@@ -1129,6 +1206,9 @@ pub struct EmuView {
     /// Capture render-options panel open (Lacrima's
     /// RenderOptionsOverlay) — right-side slide panel.
     pub render_open: bool,
+    /// The 3DS stylus press began over the free touch screen
+    /// (`input_gate::held_gesture`).
+    stylus_armed: bool,
     /// The loaded section's live render options — written through to
     /// `cfg.render` and pushed into the session's RenderShared.
     pub render: settings::RenderOpts,
@@ -1292,6 +1372,7 @@ impl EmuView {
             motion_log: None,
             motion_t0: std::time::Instant::now(),
             cap_t: 0.0,
+            section_covers_due: None,
             frame_tex: None,
             frame_aspect: 0.0,
             letterbox_key: None,
@@ -1326,6 +1407,7 @@ impl EmuView {
             scan_rx: None,
             settings_dirty: false,
             render_open: false,
+            stylus_armed: false,
             render: settings::RenderOpts::default(),
             render_dirty: false,
             handler_icon_key: None,
@@ -1485,7 +1567,7 @@ impl EmuView {
     /// has no window to tunnel into (its pad reads egui key state
     /// directly), so the flag only ever clears there.
     pub fn toggle_input_tunnel(&mut self) {
-        if matches!(self.session, Some(Session::Psx(_) | Session::Cps(_) | Session::Nes(_) | Session::Snes(_) | Session::Gba(_) | Session::N64(_))) {
+        if matches!(self.session, Some(Session::Psx(_) | Session::Cps(_) | Session::Nes(_) | Session::Snes(_) | Session::Gba(_) | Session::N3ds(_) | Session::N64(_))) {
             self.input_tun = false;
             return;
         }
@@ -1604,8 +1686,18 @@ impl EmuView {
                             );
                         }
                         if let Some(cov) = info.cover {
-                            self.cards
-                                .set_cover(&info.path, library::CoverSrc::File(cov));
+                            let src = library::CoverSrc::File(cov);
+                            // A re-fetched old auto cover: same sidecar
+                            // path, new bytes — drop the decoded texture.
+                            if info.cover_replaced {
+                                self.row.invalidate_cover(&src);
+                            }
+                            // The card's previous cover stays up until
+                            // the new one has decoded (no flicker).
+                            if let Some(old) = self.cards.cover_of(&info.path) {
+                                self.row.stand_in(&src, old);
+                            }
+                            self.cards.set_cover(&info.path, src);
                             covers_landed = true;
                         }
                     }
@@ -1622,15 +1714,27 @@ impl EmuView {
                 i += 1;
             }
         }
-        // A landed cover may be a section tile's new face.
-        if covers_landed {
-            self.refresh_section_covers(cfg);
+        // A landed cover may be a section tile's new face. The refresh
+        // stats files, so a stream of landing covers runs it at most
+        // every `SECTION_COVER_EVERY` instead of every frame.
+        if covers_landed && self.section_covers_due.is_none() {
+            self.section_covers_due = Some(std::time::Instant::now() + SECTION_COVER_EVERY);
+        }
+        if let Some(due) = self.section_covers_due {
+            let now = std::time::Instant::now();
+            if now >= due {
+                self.section_covers_due = None;
+                self.refresh_section_covers(cfg);
+            } else {
+                ctx.request_repaint_after(due - now);
+            }
         }
         // Resolvers still in flight — keep repainting so results
         // land without waiting on input events.
         if !self.meta_rxs.is_empty() {
             ctx.request_repaint();
         }
+        clear_finished_refetch(&mut self.notice, self.meta_rxs.is_empty());
     }
 
     /// Add rom paths to the active section (deduped through the card
@@ -1724,7 +1828,7 @@ impl EmuView {
             emu_meta::spawn_resolver(key, platform, self.items.clone(), cancel.clone()),
             cancel,
         ));
-        self.notice = Some("Section cache cleared — refetching…".into());
+        self.notice = Some(REFETCH_NOTICE.into());
     }
 
     /// The handler id that launches the loaded section — Lacrima's
@@ -1824,6 +1928,7 @@ impl EmuView {
             let snes = nes && self.loaded_key.as_deref() == Some(SNES_SECTION);
             let n64 = nes && self.loaded_key.as_deref() == Some(N64_SECTION);
             let gba = nes && self.loaded_key.as_deref() == Some(GBA_SECTION);
+            let n3ds = nes && self.loaded_key.as_deref() == Some(THREE_DS_SECTION);
             let pinned = self
                 .loaded_key
                 .as_deref()
@@ -1831,6 +1936,7 @@ impl EmuView {
             if !pinned {
                 self.embedded_fallback = Some(game.to_path_buf());
             }
+            let layout_3ds = cfg.three_ds_layout;
             let (tx, rx) = mpsc::channel();
             let g = game.to_path_buf();
             std::thread::spawn(move || {
@@ -1838,6 +1944,8 @@ impl EmuView {
                     n64::Session::start(&g).map(Session::N64)
                 } else if gba {
                     gba::Session::start(&g).map(Session::Gba)
+                } else if n3ds {
+                    n3ds::Session::start(&g, layout_3ds).map(Session::N3ds)
                 } else if snes {
                     snes::Session::start(&g).map(Session::Snes)
                 } else if nes {
@@ -1848,9 +1956,9 @@ impl EmuView {
                 let _ = tx.send(s);
             });
             self.launch_rx = Some(rx);
-            // The N64 session returns at once (its worker loads the
-            // ROM): no launch text flashing over the carousel.
-            self.notice = (!n64).then(|| if nes { "Preparing AruanNEX…" } else { "Preparing AruanCPSX…" }.into());
+            // The N64 / 3DS sessions return at once (their workers load
+            // the game): no launch text flashing over the carousel.
+            self.notice = (!n64 && !n3ds).then(|| if nes { "Preparing AruanNEX…" } else { "Preparing AruanCPSX…" }.into());
             return;
         }
         // Embedded AruanPSX — the core runs in-process: no exe to
@@ -1947,6 +2055,13 @@ impl EmuView {
         } else {
             None
         };
+        // 3DS through RetroArch: the section's screen layout goes into
+        // this game's core options before the core reads them.
+        if kind == xenia::Kind::RetroArch && self.loaded_key.as_deref() == Some(THREE_DS_SECTION) {
+            if let Some(err) = apply_3ds_layout(cfg, game) {
+                xenia::session_log(&format!("3DS layout not written: {err}"));
+            }
+        }
         // Per-section capture pool depth (Lacrima's LowLatencyCapture
         // → FramePoolSize 1 vs 2).
         let low_latency = self
@@ -1993,6 +2108,14 @@ impl EmuView {
     pub fn stop_session(&mut self) {
         if let Some(s) = &self.session {
             s.stop();
+        }
+    }
+
+    /// The app is closing: stop the pads' vibration and let it apply
+    /// before the process ends.
+    pub fn stop_rumble(&mut self) {
+        if let Some(Session::N64(ns)) = self.session.as_mut() {
+            ns.gamepad.stop_rumble_and_wait();
         }
     }
 
@@ -2172,6 +2295,16 @@ pub fn view(
                 if let Session::N64(ns) = &s {
                     ns.set_upscale(emu.render.n64_upscale as u32);
                     ns.set_vi_filters(emu.render.vi_filters);
+                    // Port 1's accessory: the game's own choice, else
+                    // the section default.
+                    ns.set_accessory(n64::accessory_choice(
+                        emu_meta::n64_accessory(&ns.game),
+                        emu.render.n64_accessory,
+                    ));
+                }
+                // Embedded 3DS: the 3DS section's internal resolution.
+                if let Session::N3ds(ns) = &s {
+                    ns.set_upscale(emu.render.n3ds_upscale as u32);
                 }
                 emu.session = Some(s);
                 emu.launch_rx = None;
@@ -2520,6 +2653,7 @@ pub fn view(
             ui,
             ns,
             interactive && cap_a > 0.5,
+            (emu.render.n64_rumble, emu.render.n64_rumble_strength),
             &mut emu.tun_sent,
             &mut emu.pad_note,
         );
@@ -2528,6 +2662,18 @@ pub fn view(
             ui,
             ss,
             interactive && cap_a > 0.5,
+            &mut emu.tun_sent,
+            &mut emu.pad_note,
+        );
+    } else if let Some(Session::N3ds(ns)) = emu.session.as_mut() {
+        // The Rendering panel's backdrop takes every click in the game
+        // area while it is open, so the stylus waits until it closes.
+        let stylus = emu.tun_map.filter(|_| !emu.render_open);
+        n3ds_pad_input(
+            ui,
+            ns,
+            interactive && cap_a > 0.5,
+            (stylus, &mut emu.stylus_armed),
             &mut emu.tun_sent,
             &mut emu.pad_note,
         );
@@ -2564,7 +2710,12 @@ pub fn view(
     // clicks from reaching the cards underneath.
     if emu.session.is_some() && cap_a > 0.5 {
         let cap = ui.interact(pres_rect, ui.scope_id().with("emu-capture-layer"), Sense::click());
-        if cap.double_clicked() && !emu.input_tun {
+        // On the 3DS touch screen a double tap is game input.
+        let on_touch = match (emu.session.as_ref(), cap.interact_pointer_pos(), emu.tun_map) {
+            (Some(Session::N3ds(ns)), Some(p), Some(m)) => n3ds_touch_at(ns.layout(), m, p).is_some(),
+            _ => false,
+        };
+        if cap.double_clicked() && !emu.input_tun && !on_touch {
             emu.toggle_fullscreen();
         }
         let mut open_editor = false;
@@ -2598,6 +2749,90 @@ pub fn view(
                     }
                 }
             });
+            // The capture shader, switchable while playing (the same
+            // choice as the Rendering panel's Shader list, per section).
+            if shader_menu(ui, emu.cap_shader.as_ref(), &mut emu.render.shader) {
+                emu.render_dirty = true;
+            }
+            // Embedded 3DS: the screen layout switches live.
+            if let Some(Session::N3ds(ns)) = emu.session.as_ref() {
+                use retro_layout::Layout;
+                let (cur, swapped) = ns.layout();
+                ui.menu_button("Screen Layout", |ui| {
+                    for l in Layout::ALL {
+                        if ui.selectable_label(cur == l, l.label()).clicked() {
+                            ns.set_layout(l, swapped);
+                            cfg.three_ds_layout = n3ds::pack_layout(l, swapped);
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    if ui.selectable_label(swapped, "Swap Screens").clicked() {
+                        ns.set_layout(cur, !swapped);
+                        cfg.three_ds_layout = n3ds::pack_layout(cur, !swapped);
+                        ui.close();
+                    }
+                });
+            }
+            // Embedded 3DS — the 3D is drawn at k x k pixels per screen
+            // pixel (the game's own memory keeps the native picture).
+            if let Some(Session::N3ds(ns)) = emu.session.as_ref() {
+                let now = ns.active_upscale();
+                let auto_label = format!("Auto (now {now}x)");
+                ui.menu_button("Internal Resolution", |ui| {
+                    for (v, label) in [
+                        (0u8, auto_label.as_str()),
+                        (1, "1x — Native"),
+                        (2, "2x"),
+                        (3, "3x"),
+                        (4, "4x"),
+                    ] {
+                        if ui
+                            .selectable_label(emu.render.n3ds_upscale == v, label)
+                            .clicked()
+                        {
+                            if emu.render.n3ds_upscale != v {
+                                emu.render.n3ds_upscale = v;
+                                emu.render_dirty = true;
+                            }
+                            if let Some(Session::N3ds(ns)) = emu.session.as_ref() {
+                                ns.set_upscale(v as u32);
+                            }
+                            ui.close();
+                        }
+                    }
+                });
+            }
+            // 3DS through RetroArch: the core's screen layout, per game
+            // (RetroArch's per-game options file; applies on restart).
+            if let Some((core, game_opt, core_opt)) = three_ds_layout_target(emu, cfg) {
+                use retro_layout::Layout;
+                let (cur, swapped) = retro_layout::read(&core, &game_opt, &core_opt);
+                ui.menu_button("Screen Layout", |ui| {
+                    let mut pick = None;
+                    for l in Layout::ALL {
+                        if ui.selectable_label(cur == l, l.label()).clicked() {
+                            pick = Some((l, swapped));
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    if ui.selectable_label(swapped, "Swap Screens").clicked() {
+                        pick = Some((cur, !swapped));
+                        ui.close();
+                    }
+                    if let Some((l, sw)) = pick {
+                        // One layout for the section: every RetroArch
+                        // 3DS launch writes it into that game's options.
+                        cfg.three_ds_layout = n3ds::pack_layout(l, sw);
+                        let note = match retro_layout::write(&core, &game_opt, &core_opt, l, sw) {
+                            Ok(()) => "Screen layout saved — it applies when the game restarts (Reboot)".to_string(),
+                            Err(e) => format!("Screen layout not saved: {e}"),
+                        };
+                        emu.pad_note = Some((note, std::time::Instant::now()));
+                    }
+                });
+            }
             // Embedded cores: nine savestate slots per game, stored
             // next to the disc image / romset.
             if let Some(px) = emu.session.as_ref().and_then(Session::states) {
@@ -2677,6 +2912,33 @@ pub fn view(
                         }
                     }
                 });
+                // Port 1's accessory, per game (persisted in its .meta;
+                // "Default" follows the section setting). Switched live:
+                // the game sees the pak swapped on its next poll.
+                if let Some(ns) = emu.session.as_ref().and_then(Session::n64) {
+                    let own = emu_meta::n64_accessory(&ns.game);
+                    let now = match ns.accessory() {
+                        aruannex::n64::Accessory::ControllerPak => "Controller Pak",
+                        aruannex::n64::Accessory::RumblePak => "Rumble Pak",
+                        aruannex::n64::Accessory::None => "nothing",
+                    };
+                    let default_label = format!("Default ({}, now {now})", n64_accessory_name(emu.render.n64_accessory));
+                    ui.menu_button("Accessory", |ui| {
+                        for (v, label) in [
+                            (None, default_label.as_str()),
+                            (Some(n64::ACC_AUTO), "Auto (Rumble Pak unless the game saves on the Controller Pak)"),
+                            (Some(n64::ACC_PAK), "Controller Pak"),
+                            (Some(n64::ACC_RUMBLE), "Rumble Pak"),
+                            (Some(n64::ACC_NONE), "None"),
+                        ] {
+                            if ui.selectable_label(own == v, label).clicked() {
+                                emu_meta::save_n64_accessory(&ns.game, v);
+                                ns.set_accessory(n64::accessory_choice(v, emu.render.n64_accessory));
+                                ui.close();
+                            }
+                        }
+                    });
+                }
                 ui.menu_button("VI Filters", |ui| {
                     for (v, label) in [(true, "On (console picture)"), (false, "Off (sharper)")] {
                         if ui
@@ -2885,6 +3147,9 @@ pub fn view(
             );
         }
 
+        // The cover-layout cycle only belongs to the cover list: it fades
+        // out while the game screen shows (the list toggle always stays).
+        let (covers_a, covers_on) = cover_controls(cap_a);
         // Left: the section-list toggle (StackPanel Margin 50,0,0,0,
         // 60px button — the bar-over-square glyph, lit while open).
         let cy = band.center().y;
@@ -2951,7 +3216,7 @@ pub fn view(
             .as_ref()
             .is_some_and(|s| s.external().is_some());
         let tun_on = session_on && has_win;
-        let n_right = [session_on, tun_on, session_on, upd_on, setup_on, true]
+        let n_right = [session_on, tun_on, session_on, upd_on, setup_on, covers_a > 0.001]
             .iter()
             .filter(|&&c| c)
             .count();
@@ -2988,7 +3253,7 @@ pub fn view(
         // The setup tile hides while a game captures or launches —
         // the dimmed app icon reads as noise over the band.
         let setup_x = slot(setup_on);
-        let layout_x = slot(true);
+        let layout_x = slot(covers_a > 0.001);
 
         // Capture-settings toggle (Lacrima's ToggleRenderOptions) — the
         // sliders glyph; only exists while a session captures.
@@ -3258,22 +3523,24 @@ pub fn view(
         // to both). While a session runs it makes room for the power
         // button (Lacrima's right StackPanel order: layout … power …
         // volume).
-        let right_x = layout_x;
-        let btn = Rect::from_center_size(Pos2::new(right_x, cy), Vec2::splat(60.0 * s));
-        let r = if interactive {
-            ui.interact(btn, ui.scope_id().with("emu-layout"), Sense::click())
-        } else {
-            ui.interact(btn, ui.scope_id().with("emu-layout"), Sense::hover())
+        // Hidden (no slot) while the game screen shows.
+        if !layout_x.is_nan() {
+            let btn = Rect::from_center_size(Pos2::new(layout_x, cy), Vec2::splat(60.0 * s));
+            let r = if interactive && covers_on {
+                ui.interact(btn, ui.scope_id().with("emu-layout"), Sense::click())
+            } else {
+                ui.interact(btn, ui.scope_id().with("emu-layout"), Sense::hover())
+            }
+            .on_hover_text("Cover Layout");
+            if r.clicked() {
+                cfg.cover_layout_mode = (cfg.cover_layout_mode + 1) % 3;
+                emu.settings_dirty = true;
+            }
+            if r.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            transport::icon_layout(&painter, btn, cfg.cover_layout_mode.min(2), alpha * covers_a);
         }
-        .on_hover_text("Cover Layout");
-        if r.clicked() {
-            cfg.cover_layout_mode = (cfg.cover_layout_mode + 1) % 3;
-            emu.settings_dirty = true;
-        }
-        if r.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-        transport::icon_layout(&painter, btn, cfg.cover_layout_mode.min(2), alpha);
 
         // Row 2 — the section strip slides down out of view while the
         // band holds (same trick as the music album row).
@@ -3346,18 +3613,24 @@ pub fn view(
         // item area only; the icon band and section strip stay
         // visible like the global settings overlay keeps its chrome.
         let item_area = Rect::from_min_max(content.min, Pos2::new(content.max.x, band.min.y));
+        let n64_rows = matches!(emu.session, Some(Session::N64(_))) && emu.loaded_key.as_deref() == Some(N64_SECTION);
         if render_panel(
             ui,
             &mut emu.render_open,
             &mut emu.render,
             emu.session.is_some(),
             emu.cap_shader.as_ref(),
+            n64_rows,
             item_area,
             alpha,
             interactive,
             s,
         ) {
             emu.render_dirty = true;
+            // A new section default reaches a game without its own choice.
+            if let Some(ns) = emu.session.as_ref().and_then(Session::n64) {
+                ns.set_accessory(n64::accessory_choice(emu_meta::n64_accessory(&ns.game), emu.render.n64_accessory));
+            }
         }
     } // !chrome_hidden
 
@@ -4156,6 +4429,118 @@ fn snes_pad_input(
     consume_pad_keys(ui);
 }
 
+/// The embedded 3DS's pad: the shared keyboard/gamepad buttons (X / Z /
+/// S / A = A / B / X / Y, Q / W = L / R, Enter / Backspace = Start /
+/// Select, arrows = D-pad) and the gamepad's left stick as the circle
+/// pad.
+fn n3ds_pad_input(
+    ui: &egui::Ui,
+    session: &mut n3ds::Session,
+    active: bool,
+    (map, armed): (Option<(Rect, Rect)>, &mut bool),
+    sent: &mut u32,
+    note: &mut Option<(String, std::time::Instant)>,
+) {
+    if let Some(n) = session.gamepad.pump() {
+        *note = Some((n, std::time::Instant::now()));
+    }
+    if !active {
+        session.set_pad(0, (0, 0));
+        session.set_touch(None);
+        session.set_turbo(false);
+        *armed = false;
+        return;
+    }
+    // The mouse is the stylus: held primary button on the bottom screen,
+    // pressed where nothing else (a combo box list, a menu) covers it.
+    let (pressed, down, pos) =
+        ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.latest_pos()));
+    let free = pos.is_some_and(|p| crate::input_gate::pointer_free(ui.ctx(), ui.layer_id(), p));
+    let held = crate::input_gate::held_gesture(armed, pressed, down, free);
+    let touch = match (held, pos, map) {
+        (true, Some(p), Some(m)) => n3ds_touch_at(session.layout(), m, p),
+        _ => None,
+    };
+    session.set_touch(touch);
+    let (keys, turbo) = pad_keys(ui);
+    if ui.input(|i| i.key_pressed(egui::Key::F9)) {
+        session.request_dump();
+        *note = Some(("Saving debug dump…".to_string(), std::time::Instant::now()));
+    }
+    let bits = keys | session.gamepad.digital();
+    let (left, _) = session.gamepad.sticks();
+    *sent += bits.count_ones();
+    session.set_pad(n3ds::pad_buttons(bits), n3ds_circle(left));
+    session.set_turbo(turbo);
+    consume_pad_keys(ui);
+    state_keys(ui, &*session, note);
+}
+
+/// The gamepad's left stick (-1..1, up positive — `Gamepad::sticks`) as
+/// the 3DS circle pad (-0x9C..0x9C, +y up). Both sides are up-positive:
+/// negating y inverted up/down in every game (ALBW walked backwards).
+fn n3ds_circle([x, y]: [f32; 2]) -> (i16, i16) {
+    let axis = |v: f32| (v.clamp(-1.0, 1.0) * 156.0) as i16;
+    (axis(x), axis(y))
+}
+
+/// The cover-layout cycle for the game screen's fade `cap_a` (0 = cover
+/// list, 1 = game screen): its opacity, and whether it takes clicks. It
+/// belongs to the cover list only and fades out while the game screen is
+/// up; the album-list toggle is not affected and always shows.
+fn cover_controls(cap_a: f32) -> (f32, bool) {
+    ((1.0 - cap_a).clamp(0.0, 1.0), cap_a < 0.5)
+}
+
+/// The game context menu's "Shader" submenu: None plus every capture
+/// shader, the current one ticked. Returns true when the choice changed.
+/// Shared by every game view (emulation sections and Re/Decomp).
+pub(crate) fn shader_menu(
+    ui: &mut egui::Ui,
+    shaders: Option<&cap_shader::CaptureShader>,
+    current: &mut String,
+) -> bool {
+    let Some(names) = shaders.map(|c| c.names().to_vec()) else {
+        return false;
+    };
+    let mut changed = false;
+    ui.menu_button("Shader", |ui| {
+        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+            let choices = std::iter::once((String::new(), "None".to_string()))
+                .chain(names.into_iter().map(|n| (n.clone(), n)));
+            for (name, label) in choices {
+                if ui.selectable_label(*current == name, label).clicked() {
+                    if *current != name {
+                        *current = name;
+                        changed = true;
+                    }
+                    ui.close();
+                }
+            }
+        });
+    });
+    changed
+}
+
+/// Shortest gap between two section-tile cover refreshes while covers
+/// stream in.
+const SECTION_COVER_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// A screen point to a 3DS bottom-screen pixel, through the drawn
+/// picture's rect and uv (`EmuView::tun_map`) and the screen layout.
+fn n3ds_touch_at(
+    (layout, swapped): (retro_layout::Layout, bool),
+    (dest, uv): (Rect, Rect),
+    p: Pos2,
+) -> Option<(u16, u16)> {
+    if !dest.contains(p) {
+        return None;
+    }
+    let u = uv.min.x + (p.x - dest.min.x) / dest.width() * uv.width();
+    let v = uv.min.y + (p.y - dest.min.y) / dest.height() * uv.height();
+    n3ds::touch_point(layout, swapped, u, v)
+}
+
 /// The embedded GBA's pad: the shared keyboard/gamepad map (X / Z = A /
 /// B, Q / W = L / R, Enter / Backspace = Start / Select), F9 for a debug
 /// dump and Ctrl+R for a power cycle.
@@ -4199,6 +4584,7 @@ fn n64_pad_input(
     ui: &egui::Ui,
     session: &mut n64::Session,
     active: bool,
+    (rumble_on, rumble_strength): (bool, f32),
     sent: &mut u32,
     note: &mut Option<(String, std::time::Instant)>,
 ) {
@@ -4206,6 +4592,11 @@ fn n64_pad_input(
     if let Some(n) = session.gamepad.pump() {
         *note = Some((n, std::time::Instant::now()));
     }
+    // Rumble Pak → the pads' motors, only while the game is being played
+    // (not paused, the view up and the window focused).
+    let live = active && ui.input(|i| i.focused) && !session.is_paused();
+    let level = n64::rumble_strength(session.rumble_level(), rumble_on, rumble_strength, live);
+    session.gamepad.set_rumble(level);
     if !active {
         session.set_pad(aruannex::n64::Pad::default());
         session.set_turbo(false);
@@ -4246,6 +4637,16 @@ fn n64_pad_input(
             i.consume_key(egui::Modifiers::NONE, k);
         }
     });
+}
+
+/// Display name of an N64 accessory choice (`n64::ACC_*`).
+fn n64_accessory_name(choice: u8) -> &'static str {
+    match choice {
+        n64::ACC_PAK => "Controller Pak",
+        n64::ACC_RUMBLE => "Rumble Pak",
+        n64::ACC_NONE => "None",
+        _ => "Auto",
+    }
 }
 
 /// The input tunnel — the emulator window is parked invisible and
@@ -4312,6 +4713,11 @@ pub(crate) fn tunnel_input(
                 .clamp(0.0, ch - 1.0) as i32,
         ))
     };
+    // Presses and the wheel only reach the game where no combo box
+    // list or menu covers the picture.
+    let free = ui
+        .input(|i| i.pointer.latest_pos())
+        .is_some_and(|p| crate::input_gate::pointer_free(ui.ctx(), ui.layer_id(), p));
     let btns = io.buttons;
     let mods = io.mods;
     let sent = io.sent;
@@ -4366,7 +4772,7 @@ pub(crate) fn tunnel_input(
                     // Presses need a point inside the frame; releases
                     // always forward when the button was held so a
                     // drag-out can't leave it stuck.
-                    if (*pressed && dest.contains(*pos)) || (!*pressed && held) {
+                    if (*pressed && free && dest.contains(*pos)) || (!*pressed && held) {
                         if *pressed {
                             // Re-assert activation on every click
                             // (posted, not a real focus steal; same
@@ -4403,7 +4809,7 @@ pub(crate) fn tunnel_input(
                 } => {
                     if let Some(p) = i.pointer.latest_pos() {
                         if let Some((x, y)) = map(p) {
-                            if !dest.contains(p) {
+                            if !free || !dest.contains(p) {
                                 continue;
                             }
                             // Wheel deltas are in 1/120 units in
@@ -4533,6 +4939,11 @@ pub(crate) fn tunnel_input(
             (uv.min.y + ty * uv.height()) as f64 * ch,
         ))
     };
+    // Presses and the wheel only reach the game where no combo box
+    // list or menu covers the picture.
+    let free = ui
+        .input(|i| i.pointer.latest_pos())
+        .is_some_and(|p| crate::input_gate::pointer_free(ui.ctx(), ui.layer_id(), p));
     let btns = io.buttons;
     let mods = io.mods;
     let sent = io.sent;
@@ -4586,7 +4997,7 @@ pub(crate) fn tunnel_input(
                     } else {
                         *btns &= !bit;
                     }
-                    if (*pressed && dest.contains(*pos)) || (!*pressed && held) {
+                    if (*pressed && free && dest.contains(*pos)) || (!*pressed && held) {
                         if map(*pos).is_some() {
                             session.send_input(WlInput::PointerButton {
                                 button: code,
@@ -4598,7 +5009,7 @@ pub(crate) fn tunnel_input(
                 }
                 egui::Event::MouseWheel { delta, .. } => {
                     if let Some(p) = i.pointer.latest_pos() {
-                        if dest.contains(p) {
+                        if free && dest.contains(p) {
                             session.send_input(WlInput::PointerAxis {
                                 horizontal: delta.x as f64 * 15.0,
                                 vertical: delta.y as f64 * 15.0,
@@ -4763,6 +5174,10 @@ pub(crate) struct CapFx {
     pub stats_seq: u64,
     pub stats_fps: f32,
     pub stats_ft_ms: f32,
+    /// Frames and milliseconds of the stats window (exponentially
+    /// decaying sums): fps and frame time both come from them.
+    pub stats_frames: f32,
+    pub stats_ms: f32,
     pub frametimes: std::collections::VecDeque<f32>,
     pub gpu_desc: Option<String>,
     /// Pillarbox auto-crop ("Remove side pillars") — measured bar
@@ -4787,6 +5202,8 @@ impl Default for CapFx {
             stats_seq: 0,
             stats_fps: 0.0,
             stats_ft_ms: 0.0,
+            stats_frames: 0.0,
+            stats_ms: 0.0,
             frametimes: std::collections::VecDeque::new(),
             gpu_desc: None,
             pillar_cur: (0.0, 0.0),
@@ -4820,9 +5237,22 @@ pub(crate) fn fx_stats_tick(fx: &mut CapFx, arrived: u64) {
         while fx.frametimes.len() > 240 {
             fx.frametimes.pop_front();
         }
-        fx.stats_ft_ms += (ms - fx.stats_ft_ms) * 0.15;
-        fx.stats_fps += (arrived.max(1) as f32 * 1000.0 / dt.max(0.01) - fx.stats_fps) * 0.15;
+        stats_add(fx, arrived, dt);
     }
+}
+
+/// `arrived` frames over `dt` ms into the overlay's fps / frame time.
+/// Frames and time are summed over a decaying window: fps = frames /
+/// time, frame time = time / frames. Averaging each tick's rate instead
+/// (an average of 1 / dt) read high whenever frames landed unevenly on
+/// the UI's ticks — "66.9 fps" beside "17.26 ms" for a 59.83 Hz 3DS on a
+/// faster display.
+fn stats_add(fx: &mut CapFx, arrived: u64, dt: f32) {
+    const KEEP: f32 = 0.85;
+    fx.stats_frames = fx.stats_frames * KEEP + arrived.max(1) as f32;
+    fx.stats_ms = fx.stats_ms * KEEP + dt;
+    fx.stats_ft_ms = fx.stats_ms / fx.stats_frames;
+    fx.stats_fps = 1000.0 * fx.stats_frames / fx.stats_ms.max(0.01);
 }
 
 /// Whether pillarbox bars are detected on this session's frames.
@@ -4909,6 +5339,19 @@ pub(crate) fn aspect_ratio_of(key: &str) -> Option<f64> {
         "32:9" => Some(32.0 / 9.0),
         "1:1" => Some(1.0),
         _ => None,
+    }
+}
+
+/// How far the frame covers the view (0 = fit, 1 = fill and crop).
+/// UniformToFill / Fill always cover; Uniform snaps to fill when the
+/// frame is within 12% of the view's shape — except a picture whose
+/// edges are content (`edges`: the composed 3DS screens, where a snap
+/// cut the small screen off on wide windows).
+pub(crate) fn fill_target(stretch: u8, eff: f32, dst: f32, edges: bool) -> f32 {
+    match stretch {
+        1 | 2 => 1.0,
+        _ if edges => 0.0,
+        _ => ((eff / dst - 1.0).abs() < 0.12) as u8 as f32,
     }
 }
 
@@ -5269,10 +5712,8 @@ fn draw_session(
         // otherwise it flips as the easing aspect sweeps through the
         // fill band mid-transition and crop_t reverses (the bounce).
         let dst = target.width() / target.height();
-        let want = match emu.render.stretch {
-            1 | 2 => 1.0, // UniformToFill / Fill always cover
-            _ => ((eff / dst - 1.0).abs() < 0.12) as u8 as f32,
-        };
+        let edges = emu.session.as_ref().is_some_and(|s| matches!(s, Session::N3ds(_)));
+        let want = fill_target(emu.render.stretch, eff, dst, edges);
         let dt = ui.ctx().input(|i| i.stable_dt).min(0.1);
         // Tween the pillar insets toward the debounced target — off
         // tweens back to (0,0) so the bars slide back in.
@@ -5649,10 +6090,21 @@ impl StatsSource<'_> {
             Self::Builtin { core, gpu } => (
                 "FPS",
                 "Frame time",
-                format!("{core} — built-in core ({} render)", if gpu { "GPU" } else { "CPU" }),
+                format!("{core} ({} Renderer)", if gpu { "GPU" } else { "CPU" }),
             ),
         }
     }
+}
+
+/// The stats panel's width: the graph's width, widened to the longest
+/// measured line so no label spills past the panel edge (a fixed width cut
+/// off the built-in core's source line).
+fn stats_panel_width(painter: &egui::Painter, texts: &[String], fid: &FontId, gw: f32, s: f32) -> f32 {
+    let widest = texts
+        .iter()
+        .map(|t| painter.layout_no_wrap(t.clone(), fid.clone(), Color32::WHITE).rect.width())
+        .fold(0.0_f32, f32::max);
+    gw.max(200.0 * s).max(widest) + 20.0 * s
 }
 
 pub(crate) fn draw_stats_overlay(
@@ -5688,7 +6140,13 @@ pub(crate) fn draw_stats_overlay(
     let graph = render.frametime_graph;
     let gw = 330.0 * s;
     let gh = 44.0 * s;
-    let w = gw.max(200.0 * s) + 20.0 * s;
+    let texts = [
+        format!("{fps_label}: {:.1}", fx.stats_fps),
+        format!("{ft_label}: {:.2} ms", fx.stats_ft_ms),
+        source_label.clone(),
+        gpu.map(|g| format!("GPU: {g}")).unwrap_or_default(),
+    ];
+    let w = stats_panel_width(painter, &texts, &fid, gw, s);
     let h = lines as f32 * line_h + 10.0 * s + if graph { gh + 10.0 * s } else { 0.0 };
     let panel = Rect::from_min_size(
         Pos2::new(rect.min.x + 16.0 * s, rect.max.y - 24.0 * s - h),
@@ -6039,10 +6497,8 @@ pub fn settings_tab(
     let mut scroll = ui
         .ctx()
         .data_mut(|d| d.get_persisted::<f32>(scroll_id).unwrap_or(0.0));
-    if ui
-        .ctx()
-        .input(|i| i.pointer.hover_pos().is_some_and(|p| body.contains(p)))
-    {
+    let hover = ui.ctx().input(|i| i.pointer.hover_pos());
+    if hover.is_some_and(|p| body.contains(p) && crate::input_gate::pointer_free(ui.ctx(), ui.layer_id(), p)) {
         let dy = ui.ctx().input(|i| i.smooth_scroll_delta.y);
         if dy != 0.0 {
             scroll -= dy;
@@ -6413,6 +6869,8 @@ pub fn settings_tab(
                             Align2::LEFT_CENTER,
                             if ehandler == ARUANNEX_HANDLER && key == N64_SECTION {
                                 "Runs N64 games in-process. As the unpinned default, games it can't run launch through RetroArch."
+                            } else if ehandler == ARUANNEX_HANDLER && key == THREE_DS_SECTION {
+                                "Runs decrypted 3DS games in-process. As the unpinned default, games it can't run launch through RetroArch."
                             } else if ehandler == ARUANNEX_HANDLER && key == GBA_SECTION {
                                 "Runs GBA games in-process, no BIOS needed. As the unpinned default, games it can't run launch through RetroArch."
                             } else if ehandler == ARUANNEX_HANDLER && key == SNES_SECTION {
@@ -7098,6 +7556,7 @@ pub(crate) fn render_panel(
     render: &mut settings::RenderOpts,
     live: bool,
     cap_shader: Option<&cap_shader::CaptureShader>,
+    n64: bool,
     area: Rect,
     alpha: f32,
     interactive: bool,
@@ -7223,7 +7682,7 @@ pub(crate) fn render_panel(
     egui::ScrollArea::vertical()
         .auto_shrink([false; 2])
         .show(&mut pui, |pui| {
-            render_panel_rows(pui, render, cap_shader, ps);
+            render_panel_rows(pui, render, cap_shader, n64, ps);
         });
 
     *render != before
@@ -7233,8 +7692,33 @@ fn render_panel_rows(
     pui: &mut egui::Ui,
     render: &mut settings::RenderOpts,
     cap_shader: Option<&cap_shader::CaptureShader>,
+    n64: bool,
     ps: f32,
 ) {
+    // N64 section: controller port 1's accessory (the default for games
+    // without their own choice in the capture menu) and the Rumble Pak's
+    // gamepad vibration.
+    if n64 {
+        pui.horizontal(|ui| {
+            row_label(ui, "Accessory", ps);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                egui::ComboBox::from_id_salt("render-n64-accessory")
+                    .selected_text(n64_accessory_name(render.n64_accessory))
+                    .width(170.0 * ps)
+                    .show_ui(ui, |ui| {
+                        for v in [n64::ACC_AUTO, n64::ACC_PAK, n64::ACC_RUMBLE, n64::ACC_NONE] {
+                            ui.selectable_value(&mut render.n64_accessory, v, n64_accessory_name(v));
+                        }
+                    })
+                    .response
+                    .on_hover_text("Auto = Rumble Pak, or the Controller Pak for games that save on it");
+            });
+        });
+        pui.add_space(10.0 * ps);
+        render_toggle(pui, "Rumble", &mut render.n64_rumble, ps);
+        render_slider(pui, "Rumble Strength", &mut render.n64_rumble_strength, 0.0, 1.0, 1.0, ps);
+        pui.add_space(6.0 * ps);
+    }
     // SelectedStretch — Uniform / UniformToFill / Fill.
     pui.horizontal(|ui| {
         row_label(ui, "Stretch", ps);
@@ -7880,6 +8364,58 @@ mod tests {
         assert!(section_render(&cfg, "N64").stats_overlay);
     }
 
+    /// Without a capture shader pipeline (no wgpu backend) the Shader
+    /// submenu is left out and nothing changes.
+    #[test]
+    fn shader_menu_needs_the_shader_pipeline() {
+        let ctx = egui::Context::default();
+        let mut shader = "CRT_TV".to_string();
+        let mut changed = true;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            changed = shader_menu(ui, None, &mut shader);
+        });
+        out.textures_delta.clear();
+        assert!(!changed);
+        assert_eq!(shader, "CRT_TV");
+    }
+
+    /// The cover-layout icon shows (and clicks) only over the cover list,
+    /// never over the game screen.
+    #[test]
+    fn cover_controls_hide_over_the_game_screen() {
+        assert_eq!(cover_controls(0.0), (1.0, true), "cover list");
+        assert_eq!(cover_controls(1.0), (0.0, false), "game screen");
+        let (a, on) = cover_controls(0.75);
+        assert!(a < 0.5 && !on, "fading in: dim and not clickable");
+    }
+
+    /// Stick up is circle pad up: the y axis was negated, so pushing the
+    /// stick up walked Link down in A Link Between Worlds.
+    #[test]
+    fn stick_up_is_circle_pad_up() {
+        assert_eq!(n3ds_circle([0.0, 1.0]), (0, 156));
+        assert_eq!(n3ds_circle([0.0, -1.0]), (0, -156));
+        assert_eq!(n3ds_circle([1.0, 0.0]), (156, 0));
+        assert_eq!(n3ds_circle([-2.0, 0.0]), (-156, 0), "clamped");
+    }
+
+    /// The stats panel grows to its longest line: a fixed width let the
+    /// source line spill past the panel's right edge.
+    #[test]
+    fn stats_panel_fits_its_longest_line() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+        out.textures_delta.clear();
+        let painter = egui::Painter::new(ctx.clone(), egui::LayerId::background(), Rect::EVERYTHING);
+        let fid = FontId::monospace(15.0);
+        let long = "WGC — CPU capture (a long interop failure message that goes on and on)".to_string();
+        let measured = painter.layout_no_wrap(long.clone(), fid.clone(), Color32::WHITE).rect.width();
+        let w = stats_panel_width(&painter, &["FPS: 60.0".into(), long], &fid, 330.0, 1.0);
+        assert!(w >= measured + 20.0, "panel {w} narrower than line {measured} + padding");
+        let short = stats_panel_width(&painter, &["FPS: 60.0".into()], &fid, 330.0, 1.0);
+        assert_eq!(short, 350.0, "short lines keep the graph width");
+    }
+
     /// The stats overlay names a built-in core instead of claiming a WGC
     /// capture (internal cores were all labelled "WGC — CPU capture");
     /// external emulators keep the capture wording.
@@ -7888,13 +8424,108 @@ mod tests {
         let s = Session::Gba(gba::Session::dummy(PathBuf::from("g.gba")));
         assert_eq!(s.builtin_core(), Some(("AruanNEX", false)));
         let (fps, ft, src) = StatsSource::Builtin { core: "AruanNEX", gpu: false }.labels();
-        assert_eq!((fps, ft, src.as_str()), ("FPS", "Frame time", "AruanNEX — built-in core (CPU render)"));
+        assert_eq!((fps, ft, src.as_str()), ("FPS", "Frame time", "AruanNEX (CPU Renderer)"));
         let (_, _, src) = StatsSource::Builtin { core: "AruanPSX", gpu: true }.labels();
-        assert_eq!(src, "AruanPSX — built-in core (GPU render)");
+        assert_eq!(src, "AruanPSX (GPU Renderer)");
         let (fps, _, src) = StatsSource::Capture { gpu_live: false, gpu_err: Some("no adapter") }.labels();
         assert_eq!((fps, src.as_str()), ("Capture FPS", "WGC — CPU capture (no adapter)"));
         let (_, _, src) = StatsSource::Capture { gpu_live: true, gpu_err: None }.labels();
         assert_eq!(src, "WGC — DX12 interop");
+    }
+
+    /// The viewport maps the mouse into the drawn picture (its rect and
+    /// uv) before the layout picks the bottom screen: Default puts it in
+    /// the lower half, and a point outside the picture never touches.
+    #[test]
+    fn mouse_maps_to_the_3ds_touch_screen() {
+        use retro_layout::Layout;
+        let dest = Rect::from_min_size(Pos2::new(100.0, 0.0), Vec2::new(400.0, 480.0));
+        let full = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        let m = (dest, full);
+        // Bottom screen's centre in Default: picture (200, 360).
+        assert_eq!(n3ds_touch_at((Layout::Default, false), m, Pos2::new(300.0, 360.0)), Some((160, 120)));
+        assert_eq!(n3ds_touch_at((Layout::Default, false), m, Pos2::new(300.0, 100.0)), None);
+        assert_eq!(n3ds_touch_at((Layout::Default, false), m, Pos2::new(50.0, 360.0)), None);
+        // Picture drawn at twice the size: same pixel.
+        let big = (Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 960.0)), full);
+        assert_eq!(n3ds_touch_at((Layout::Default, false), big, Pos2::new(400.0, 720.0)), Some((160, 120)));
+    }
+
+    /// The 3DS Large layout (2.1:1) in a wide view snapped to fill and
+    /// cropped the small screen off the right edge; composed screens fit.
+    #[test]
+    fn composed_3ds_screens_never_snap_to_fill() {
+        let (pic, view) = (1520.0 / 720.0, 2.2);
+        assert_eq!(fill_target(0, pic, view, false), 1.0, "other cores still snap");
+        assert_eq!(fill_target(0, pic, view, true), 0.0);
+        assert_eq!(fill_target(1, pic, view, true), 1.0, "an explicit fill still fills");
+    }
+
+    /// A built-in core is the default for its section until the user
+    /// picks an external emulator — 3DS included now that AruanNEX runs
+    /// its games; a pinned external handler still wins.
+    #[test]
+    fn built_in_cores_are_the_default_until_an_external_is_picked() {
+        for key in [PSX_SECTION, FBN_SECTION, NES_SECTION, SNES_SECTION, N64_SECTION, GBA_SECTION, THREE_DS_SECTION] {
+            let (h, _) = embedded_handler(key).expect("has a built-in core");
+            assert_eq!(fallback_handler(key), Some(h), "{key}");
+        }
+        let mut cfg = settings::Emulation::default();
+        let mut emu = EmuView::new();
+        emu.loaded_key = Some(THREE_DS_SECTION.to_string());
+        assert_eq!(emu.active_handler(&cfg).as_deref(), Some(ARUANNEX_HANDLER));
+        cfg.default_handlers.insert(THREE_DS_SECTION.to_string(), RETROARCH_HANDLER.to_string());
+        assert_eq!(emu.active_handler(&cfg).as_deref(), Some(RETROARCH_HANDLER));
+        assert_eq!(fallback_handler(GENESIS_SECTION), Some(RETROARCH_HANDLER), "no built-in core");
+    }
+
+    /// "Section cache cleared — refetching…" leaves once the refetch is
+    /// done; other notices (errors) are not touched.
+    #[test]
+    fn refetch_notice_clears_when_the_refetch_finishes() {
+        let mut n = Some(REFETCH_NOTICE.to_string());
+        clear_finished_refetch(&mut n, false);
+        assert_eq!(n.as_deref(), Some(REFETCH_NOTICE), "still fetching");
+        clear_finished_refetch(&mut n, true);
+        assert_eq!(n, None);
+        let mut e = Some("Folder scan failed.".to_string());
+        clear_finished_refetch(&mut e, true);
+        assert!(e.is_some());
+    }
+
+    /// Two buttons with the same label on one card (the built-in row's and
+    /// the RetroArch row's "Set default") must stay separate widgets: with a
+    /// label-only id the first never got clicks and the second fired both,
+    /// so AruanNEX could not be made the 3DS default.
+    #[test]
+    fn same_label_buttons_click_independently() {
+        let ctx = egui::Context::default();
+        let a = Pos2::new(20.0, 20.0);
+        let b = Pos2::new(20.0, 120.0);
+        let run = |events: Vec<egui::Event>| {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::splat(400.0)));
+            raw.events = events;
+            let mut hit = (false, false);
+            let mut out = ctx.run_ui(raw, |ui| {
+                let c = Color32::GRAY;
+                hit.0 = crate::flat_button(ui, a, "Set default", 1.0, true, c, c, 1.0).0;
+                hit.1 = crate::flat_button(ui, b, "Set default", 1.0, true, c, c, 1.0).0;
+            });
+            out.textures_delta.clear();
+            hit
+        };
+        let p = a + Vec2::new(10.0, 10.0);
+        let btn = |pressed| egui::Event::PointerButton {
+            pos: p,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        run(vec![]);
+        run(vec![egui::Event::PointerMoved(p)]);
+        run(vec![btn(true)]);
+        assert_eq!(run(vec![btn(false)]), (true, false));
     }
 
     /// GBA defaults to AruanNEX too (the section picks the GBA core, which
@@ -8003,7 +8634,8 @@ mod tests {
     /// row or the bottom-pinned status text lands on the buttons.
     #[test]
     fn embedded_row_grows_retroarch_card() {
-        assert_eq!(card_body_h(THREE_DS_SECTION), 228.0);
+        // RetroArch card + the AruanNEX row.
+        assert_eq!(card_body_h(THREE_DS_SECTION), 228.0 + 104.0);
         assert_eq!(card_body_h(FBN_SECTION), 228.0 + 104.0);
         assert_eq!(card_body_h(PSX_SECTION), 300.0);
         assert_eq!(card_body_h("NOPE"), 74.0);
@@ -8255,8 +8887,34 @@ mod tests {
         assert_eq!(fx.frametimes.len(), 2);
         let expected_ms = fx.frametimes[0];
         let expected_fps = 2.0 * 1000.0 / (expected_ms * 2.0);
-        assert!((fx.stats_ft_ms - expected_ms * 0.15).abs() < 0.01);
-        assert!((fx.stats_fps - expected_fps * 0.15).abs() < 0.5);
+        assert!((fx.stats_ft_ms - expected_ms).abs() < 0.01);
+        assert!((fx.stats_fps - expected_fps).abs() < 0.5);
+    }
+
+    /// Regression ("FPS 66.9 / frame time 17.26 ms" for a 59.83 Hz 3DS):
+    /// frames arriving unevenly on the UI's ticks (two ticks apart, then
+    /// three, at 144 Hz) — the rate is frames over time, and frame rate
+    /// and frame time agree.
+    #[test]
+    fn capfx_stats_rate_is_frames_over_time() {
+        let mut fx = CapFx::default();
+        // dt alternating 13.9 / 20.8 ms, one frame each: 17.35 ms mean,
+        // 57.6 fps (the per-tick average of rates said 60.0).
+        for i in 0..400 {
+            stats_add(&mut fx, 1, if i % 2 == 0 { 13.9 } else { 20.8 });
+        }
+        assert!((fx.stats_fps * fx.stats_ft_ms - 1000.0).abs() < 0.5);
+        // (The newest interval weighs most: 56.8-58.4 depending on which
+        // came last; never the 60.0 of averaged rates.)
+        assert!((56.5..58.6).contains(&fx.stats_fps), "{}", fx.stats_fps);
+        // Through the real tick: the reading follows frames over time.
+        let mut fx = CapFx::default();
+        fx_stats_tick(&mut fx, 1);
+        for _ in 0..6 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            fx_stats_tick(&mut fx, 1);
+        }
+        assert!((fx.stats_fps * fx.stats_ft_ms - 1000.0).abs() < 1.0);
     }
 
     /// A stalled tick must not flood the ring — the arrival burst is

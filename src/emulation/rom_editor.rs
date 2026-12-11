@@ -506,6 +506,9 @@ impl RomEditor {
         // Fields → .meta + .title; active cover → .img sidecar.
         emu_meta::write_title(&self.path, &self.title);
         let cover = self.images.iter().find(|i| i.kind == ImgKind::Cover);
+        // A cover whose bytes differ from the current sidecar was
+        // picked here — the auto fetch must never replace it.
+        let prev_cover = std::fs::read(emu_meta::cover_path(&self.path)).ok();
         match cover {
             Some(img) => {
                 emu_meta::write_cover(&self.path, &img.data);
@@ -559,6 +562,15 @@ impl RomEditor {
             // Screen rotation (embedded arcade core) — same rule.
             screen_rotation: prev.screen_rotation,
             detected_rotation: prev.detected_rotation,
+            screen_layout: prev.screen_layout,
+            n64_accessory: prev.n64_accessory,
+            cover_manual: cover_marked_manual(
+                cover.map(|c| c.data.as_slice()),
+                prev_cover.as_deref(),
+                prev.cover_manual,
+            ),
+            cover_rev: prev.cover_rev,
+            title_rev: prev.title_rev,
             images: refs,
         };
         emu_meta::save_meta(&self.path, &doc).map_err(|e| format!("Save failed: {e}"))
@@ -1702,9 +1714,52 @@ fn clipboard_image() -> Option<Vec<u8>> {
     None
 }
 
+/// Does the cover saved by the editor count as the user's pick? A
+/// cover whose bytes differ from the sidecar was chosen here (search
+/// pick, Add URL, promoted alternate); an unchanged one keeps its old
+/// verdict; no cover at all leaves the slot to the auto fetch again.
+fn cover_marked_manual(new_cover: Option<&[u8]>, prev_sidecar: Option<&[u8]>, prev_manual: bool) -> bool {
+    match new_cover {
+        None => false,
+        Some(c) => prev_manual || prev_sidecar != Some(c),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Saving in the editor keeps the fields other parts of the app own
+    /// in the same `.meta` — the N64 accessory choice among them.
+    #[test]
+    fn editor_save_keeps_the_n64_accessory() {
+        let rom = std::env::temp_dir().join(format!("aes_editor_keeps_{}", std::process::id())).join("Game (USA).z64");
+        emu_meta::save_n64_accessory(&rom, Some(crate::emulation::n64::ACC_RUMBLE));
+        emu_meta::save_rotation(&rom, emu_meta::ROTATION_V);
+        let mut ed = RomEditor::new();
+        ed.path = rom.clone();
+        ed.title = "Game".into();
+        ed.save().unwrap();
+        let doc = emu_meta::load_meta(&rom).unwrap();
+        assert_eq!(doc.n64_accessory, Some(crate::emulation::n64::ACC_RUMBLE));
+        assert_eq!(doc.screen_rotation, emu_meta::ROTATION_V);
+        assert!(doc.user_edited);
+        emu_meta::save_n64_accessory(&rom, None);
+        assert_eq!(emu_meta::n64_accessory(&rom), None);
+    }
+
+    /// A cover picked in the editor is marked manual so the auto
+    /// fetch's one-time re-fetch of old covers never replaces it; an
+    /// unchanged cover keeps its verdict, a removed one is not manual.
+    #[test]
+    fn editor_cover_pick_is_marked_manual() {
+        let (old, new) = (b"old-bytes".as_slice(), b"new-bytes".as_slice());
+        assert!(cover_marked_manual(Some(new), Some(old), false));
+        assert!(cover_marked_manual(Some(new), None, false));
+        assert!(!cover_marked_manual(Some(old), Some(old), false));
+        assert!(cover_marked_manual(Some(old), Some(old), true));
+        assert!(!cover_marked_manual(None, Some(old), true));
+    }
 
     // Lacrima's WallpaperBezelImageHeuristics.InferKind — bezel
     // tokens win, then aspect (≥1.55 bezel / ≤0.85 wallpaper),

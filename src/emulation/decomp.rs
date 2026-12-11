@@ -2857,6 +2857,11 @@ pub fn view(
                     }
                 }
             });
+            // The capture shader, switchable while playing (saved to
+            // the DECOMP render slot like the panel's Shader list).
+            if crate::emulation::shader_menu(ui, view.cap_shader.as_ref(), &mut view.render.shader) {
+                view.render_dirty = true;
+            }
             if ui.button("Close Game").clicked() {
                 close_game = true;
                 ui.close();
@@ -2878,6 +2883,7 @@ pub fn view(
             &mut view.render,
             view.session.is_some(),
             view.cap_shader.as_ref(),
+            false,
             item_area,
             alpha,
             interactive,

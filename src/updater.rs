@@ -49,8 +49,15 @@ fn set(p: &Shared, stage: &str, frac: f32) {
 // Versions / release feed
 // ------------------------------------------------------------------
 
+/// The running build's version: the release tag the build was cut
+/// from (`AES_VERSION`, set by release.yml; Cargo only accepts
+/// MAJOR.MINOR.PATCH package versions, tags like `v1.1b-Beta1` don't
+/// fit there), else the package version.
 pub fn current_version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
+    match option_env!("AES_VERSION") {
+        Some(v) if !v.is_empty() => v,
+        _ => env!("CARGO_PKG_VERSION"),
+    }
 }
 
 /// This platform's release asset name (matches release.yml).
@@ -62,52 +69,60 @@ fn platform_asset() -> &'static str {
     }
 }
 
-/// Semver-ish compare: `v0.2.0` > `0.1.9`; a pre-release suffix
-/// (`-rc1`) orders *before* the same bare version, and suffixes
-/// order semver-ish among themselves (`rc2` < `rc10`).
+/// Release ordering. A version is a core plus an optional suffix after
+/// the first `-`, `_` or space (`v1.1b-Beta1` = core `1.1b`, suffix
+/// `Beta1`; a leading `v` and `.` are ignored).
+///
+/// - Cores compare part by part (`.`-separated): the number first, then
+///   any letters after it, so `1.1` < `1.1b` < `1.1c` < `1.2`; missing
+///   parts count as 0.
+/// - On equal cores a suffixed version is NEWER than the bare one:
+///   `1.1b-Beta1` follows `1.1b` and comes before `1.1c`.
+/// - Suffixes compare in natural order, letters case-insensitively and
+///   numbers by value: `Beta1` < `Beta2` < `Beta10`, `alpha` < `beta`.
 pub fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    fn parts(s: &str) -> (Vec<u64>, &str) {
-        let s = s.trim().trim_start_matches('v');
-        let (core, pre) = s.split_once('-').unwrap_or((s, ""));
-        (
-            core.split('.')
-                .map(|p| p.parse::<u64>().unwrap_or(0))
-                .collect(),
-            pre,
-        )
-    }
-    let (an, apre) = parts(a);
-    let (bn, bpre) = parts(b);
-    use std::cmp::Ordering::*;
-    for i in 0..an.len().max(bn.len()) {
-        match an.get(i).copied().unwrap_or(0).cmp(&bn.get(i).copied().unwrap_or(0)) {
-            Equal => {}
-            o => return o,
-        }
-    }
-    pre_cmp(apre, bpre)
+    let (ac, asuf) = split_version(a);
+    let (bc, bsuf) = split_version(b);
+    core_cmp(ac, bc).then_with(|| suffix_cmp(asuf, bsuf))
 }
 
-/// Semver pre-release compare: digit and alpha runs compared
-/// separately (`rc2` < `rc10`, `alpha` < `beta`, numeric < alpha);
-/// `.`, `-`, `_` are separators, and an empty suffix (bare release)
-/// sorts above any pre-release.
-fn pre_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    use std::cmp::Ordering::*;
-    match (a.is_empty(), b.is_empty()) {
-        (true, true) => return Equal,
-        (true, false) => return Greater,
-        (false, true) => return Less,
-        _ => {}
+/// `v1.1b-Beta1` -> (`1.1b`, `Beta1`).
+fn split_version(s: &str) -> (&str, &str) {
+    let s = s.trim().trim_start_matches(['v', 'V']).trim_start_matches('.');
+    s.split_once(['-', '_', ' ']).unwrap_or((s, ""))
+}
+
+/// Part by part: the leading number, then the letters after it.
+fn core_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    fn part(p: &str) -> (u64, String) {
+        let digits = p.find(|c: char| !c.is_ascii_digit()).unwrap_or(p.len());
+        (p[..digits].parse().unwrap_or(0), p[digits..].to_ascii_lowercase())
     }
+    let (ap, bp): (Vec<&str>, Vec<&str>) = (a.split('.').collect(), b.split('.').collect());
+    for i in 0..ap.len().max(bp.len()) {
+        let (an, al) = part(ap.get(i).copied().unwrap_or(""));
+        let (bn, bl) = part(bp.get(i).copied().unwrap_or(""));
+        // Letters by length first: `z` < `aa`.
+        let ord = an.cmp(&bn).then(al.len().cmp(&bl.len())).then_with(|| al.cmp(&bl));
+        if ord.is_ne() {
+            return ord;
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+/// No suffix sorts first; suffixes compare as runs of digits (by value)
+/// and letters (case-insensitively), a digit run before a letter run.
+fn suffix_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering::*;
     fn take(s: &str) -> Option<(bool, &str, &str)> {
-        let s = s.trim_start_matches(['.', '-', '_']);
+        let s = s.trim_start_matches(['.', '-', '_', ' ']);
         if s.is_empty() {
             return None;
         }
         let num = s.starts_with(|c: char| c.is_ascii_digit());
         let end = s
-            .find(|c: char| c.is_ascii_digit() != num)
+            .find(|c: char| c.is_ascii_digit() != num || matches!(c, '.' | '-' | '_' | ' '))
             .unwrap_or(s.len());
         Some((num, &s[..end], &s[end..]))
     }
@@ -125,7 +140,7 @@ fn pre_cmp(a: &str, b: &str) -> std::cmp::Ordering {
                         .cmp(&bv.parse::<u64>().unwrap_or(u64::MAX)),
                     (true, false) => Less,
                     (false, true) => Greater,
-                    (false, false) => av.cmp(bv),
+                    (false, false) => av.to_ascii_lowercase().cmp(&bv.to_ascii_lowercase()),
                 };
                 if ord != Equal {
                     return ord;
@@ -135,6 +150,21 @@ fn pre_cmp(a: &str, b: &str) -> std::cmp::Ordering {
             }
         }
     }
+}
+
+/// The newest release in `list`; pre-releases count only when
+/// `include_pre` (the Updates tab's "Include pre-releases").
+pub fn newest(list: &[Release], include_pre: bool) -> Option<&Release> {
+    list.iter()
+        .filter(|r| include_pre || !r.prerelease)
+        .max_by(|a, b| version_cmp(&a.tag, &b.tag))
+}
+
+/// `list` newest first.
+pub fn sorted_newest_first(list: &[Release]) -> Vec<Release> {
+    let mut v = list.to_vec();
+    v.sort_by(|a, b| version_cmp(&b.tag, &a.tag));
+    v
 }
 
 fn agent() -> ureq::Agent {
@@ -393,11 +423,17 @@ pub fn apply_update_helper(target: &Path) -> ! {
 // Async check helpers (worker → channel, polled per frame)
 // ------------------------------------------------------------------
 
-/// Startup check: newest non-prerelease, on a worker.
-pub fn spawn_latest() -> mpsc::Receiver<Result<Option<Release>, String>> {
+/// Startup check on a worker: the newest stable release, or the newest
+/// of all releases when pre-releases are included.
+pub fn spawn_latest(include_pre: bool) -> mpsc::Receiver<Result<Option<Release>, String>> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(latest_release());
+        let res = if include_pre {
+            fetch_releases().map(|list| newest(&list, true).cloned())
+        } else {
+            latest_release()
+        };
+        let _ = tx.send(res);
     });
     rx
 }
@@ -416,20 +452,58 @@ mod tests {
     use super::*;
 
     #[test]
-    fn version_cmp_semverish() {
+    fn versions_order_by_number() {
         use std::cmp::Ordering::*;
         assert_eq!(version_cmp("v0.2.0", "0.1.9"), Greater);
         assert_eq!(version_cmp("0.1.0", "0.1.0"), Equal);
         assert_eq!(version_cmp("v0.1.0", "v0.2.0"), Less);
         assert_eq!(version_cmp("0.10.0", "0.9.9"), Greater);
-        // Same numbers: release beats its own rc.
-        assert_eq!(version_cmp("0.2.0", "0.2.0-rc1"), Greater);
-        assert_eq!(version_cmp("0.2.0-rc1", "0.2.0"), Less);
-        // Sequential rcs order; numeric runs compare numerically.
-        assert_eq!(version_cmp("0.1.1-rc2", "v0.1.1-rc1"), Greater);
-        assert_eq!(version_cmp("0.1.1-rc10", "0.1.1-rc2"), Greater);
-        assert_eq!(version_cmp("0.1.1-rc1", "0.1.1-rc2"), Less);
+        assert_eq!(version_cmp("1.1", "1.1.0"), Equal, "missing parts are 0");
+    }
+
+    /// The owner's rule: a pre-release follows its base version and
+    /// comes before the next one — v1.1b < v1.1b-Beta1 < v1.1c < v1.2.
+    #[test]
+    fn pre_releases_follow_their_base_version() {
+        use std::cmp::Ordering::*;
+        let order = [
+            "v1.1",
+            "v1.1a",
+            "v1.1b",
+            "v1.1b-Beta1",
+            "v1.1b-Beta2",
+            "v1.1b-Beta10",
+            "v.1.1c",
+            "v1.1z",
+            "v1.1aa",
+            "v1.2",
+            "v1.2-rc1",
+            "v2.0",
+        ];
+        for w in order.windows(2) {
+            assert_eq!(version_cmp(w[0], w[1]), Less, "{} < {}", w[0], w[1]);
+            assert_eq!(version_cmp(w[1], w[0]), Greater, "{} > {}", w[1], w[0]);
+        }
+        assert_eq!(version_cmp("v1.1b-beta1", "v1.1b-Beta1"), Equal, "case-insensitive");
         assert_eq!(version_cmp("0.1.1-beta", "0.1.1-alpha"), Greater);
+        assert_eq!(version_cmp("0.1.0-rc1", "0.1.1"), Less);
+    }
+
+    fn rel(tag: &str, pre: bool) -> Release {
+        Release { tag: tag.into(), prerelease: pre, date: String::new(), asset_url: String::new() }
+    }
+
+    /// With pre-releases included the newest of all is offered;
+    /// otherwise only stable releases count.
+    #[test]
+    fn newest_honours_the_pre_release_toggle() {
+        let list = [rel("v1.1b", false), rel("v1.1b-Beta2", true), rel("v1.1b-Beta1", true), rel("v1.0", false)];
+        assert_eq!(newest(&list, false).map(|r| r.tag.as_str()), Some("v1.1b"));
+        assert_eq!(newest(&list, true).map(|r| r.tag.as_str()), Some("v1.1b-Beta2"));
+        let with_next = [rel("v1.1c", false), rel("v1.1b-Beta2", true)];
+        assert_eq!(newest(&with_next, true).map(|r| r.tag.as_str()), Some("v1.1c"));
+        let tags: Vec<String> = sorted_newest_first(&list).into_iter().map(|r| r.tag).collect();
+        assert_eq!(tags, ["v1.1b-Beta2", "v1.1b-Beta1", "v1.1b", "v1.0"]);
     }
 
     #[test]

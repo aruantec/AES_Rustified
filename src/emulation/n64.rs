@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use aruannex::n64::{self, Inputs, N64, Pad, button};
+use aruannex::n64::{self, Accessory, Inputs, N64, Pad, SaveType, button};
 use aruanpsx::buttons as b;
 
 use crate::emulation::psx::{self, AudioQueue, StateReq};
@@ -34,6 +34,86 @@ pub const AUTO: u32 = 0;
 const DEAD_ZONE: f32 = 0.12;
 /// A host right stick past this presses the matching C button.
 const C_THRESHOLD: f32 = 0.5;
+
+/// Port 1 accessory choices — the per-game `.meta` `n64_accessory` and
+/// the section default `RenderOpts::n64_accessory`.
+pub const ACC_AUTO: u8 = 0;
+pub const ACC_PAK: u8 = 1;
+pub const ACC_RUMBLE: u8 = 2;
+pub const ACC_NONE: u8 = 3;
+
+/// The choice in effect: the game's own wins over the section default.
+pub fn accessory_choice(game: Option<u8>, section: u8) -> u8 {
+    match game {
+        Some(c) if c <= ACC_NONE => c,
+        _ => section.min(ACC_NONE),
+    }
+}
+
+/// What goes into port 1 for a choice. Auto = the Rumble Pak, except
+/// for games whose saves live on the Controller Pak: a cartridge without
+/// a save chip, or a pak that already holds notes (the game, or an
+/// imported `.pak`, put saves there — Mario Kart ghosts, say).
+pub fn resolve_accessory(choice: u8, save: SaveType, pak_in_use: bool) -> Accessory {
+    match choice {
+        ACC_PAK => Accessory::ControllerPak,
+        ACC_RUMBLE => Accessory::RumblePak,
+        ACC_NONE => Accessory::None,
+        _ if save == SaveType::None || pak_in_use => Accessory::ControllerPak,
+        _ => Accessory::RumblePak,
+    }
+}
+
+/// Frames the motor's duty is averaged over (~67 ms): games drive the
+/// motor with on/off patterns, often a frame or two each; the average
+/// is the strength they mean.
+const RUMBLE_WINDOW: usize = 4;
+
+/// The motor's duty over the last `RUMBLE_WINDOW` frames.
+#[derive(Default)]
+pub struct RumbleMeter {
+    hist: [f32; RUMBLE_WINDOW],
+    at: usize,
+}
+
+impl RumbleMeter {
+    pub fn push(&mut self, duty: f32) -> f32 {
+        self.hist[self.at] = duty.clamp(0.0, 1.0);
+        self.at = (self.at + 1) % RUMBLE_WINDOW;
+        self.level()
+    }
+
+    pub fn level(&self) -> f32 {
+        self.hist.iter().sum::<f32>() / RUMBLE_WINDOW as f32
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Gamepad vibration (0..1) for a motor level: off below a trace, else
+/// a floor (a pad motor barely spins at low power, while the Rumble
+/// Pak's is felt at any duty) plus the rest in proportion, scaled by the
+/// user's strength. Off when vibration is disabled or the game can't be
+/// felt (`live` = playing: focused, not paused, view up).
+pub fn rumble_strength(level: f32, enabled: bool, strength: f32, live: bool) -> f32 {
+    if !enabled || !live || !(level >= 0.01) {
+        return 0.0;
+    }
+    ((0.3 + 0.7 * level.min(1.0)) * strength.clamp(0.0, 1.0)).min(1.0)
+}
+
+/// Port 1's accessory between the UI and the worker.
+#[derive(Default)]
+struct PakShared {
+    /// `ACC_*` the user picked (applied live by the worker).
+    choice: AtomicU8,
+    /// `Accessory::code` of what is plugged in now.
+    plugged: AtomicU8,
+    /// Motor level (`RumbleMeter`, f32 bits); 0 while paused or stopped.
+    rumble: AtomicU32,
+}
 
 /// Auto internal resolution: picks the highest scale the host keeps up
 /// with. It judges by OUTCOME — the emulation falling behind the wall
@@ -74,6 +154,14 @@ pub struct AutoScale {
     /// overloads are tolerated (they proved not to depend on the scale).
     futile: u32,
     tolerant: u32,
+    /// Share of the frame's work that grows with the pixel count (1 =
+    /// all of it: the N64's upscaled drawing on the CPU). A renderer on
+    /// the host GPU (the 3DS) draws at any scale for nearly the same CPU
+    /// time: only its read-back and the composition grow.
+    share: f64,
+    /// Climb only while the next scale's predicted load stays under this
+    /// (`TARGET` for the pixel-bound model).
+    target: f64,
 }
 
 /// A step down under verification: did lowering the scale cut the
@@ -142,6 +230,9 @@ impl AutoScale {
     /// 56% from 3x, 75% from 2x). Conker's heavy scene fell 6% from 3x to
     /// 2x — a flat "fell under 95%" read that as help and went on to 1x.
     const HELPED_SHARE: f64 = 0.3;
+    /// The least relative load drop that counts as help (below every
+    /// share-1 threshold: 0.13 from 4x).
+    const HELPED_MIN: f64 = 0.1;
     /// Frames over this many budgets are hitches (see `frame`).
     const HITCH: f64 = 2.0;
     /// Overloads ignored after a futile step (doubling per futile step
@@ -149,6 +240,14 @@ impl AutoScale {
     const TOLERANT_FRAMES: u32 = 600;
 
     pub fn new(start: u32) -> Self {
+        Self::with_cost(start, 1.0, Self::TARGET)
+    }
+
+    /// Auto for a core whose work grows with the pixel count only by
+    /// `share` (see the field): the predicted cost of the next scale is
+    /// `load * (1 - share + share * pixel ratio)`, and it climbs while
+    /// that stays under `target`.
+    pub fn with_cost(start: u32, share: f64, target: f64) -> Self {
         AutoScale {
             scale: start.clamp(1, MAX_UPSCALE),
             load: 0.5,
@@ -167,19 +266,34 @@ impl AutoScale {
             probe: None,
             futile: 0,
             tolerant: 0,
+            share: share.clamp(0.0, 1.0),
+            target: target.clamp(0.1, Self::HIGH),
         }
+    }
+
+    /// The work at a scale `pixels` times the current one's pixel count.
+    fn grown(&self, pixels: f64) -> f64 {
+        1.0 - self.share + self.share * pixels
     }
 
     pub fn scale(&self) -> u32 {
         self.scale
     }
 
+    /// The smoothed work time over the frame budget (diagnostics).
+    pub fn load(&self) -> f64 {
+        self.load
+    }
+
     /// Did the step down from `p.from` lower the load (now `after`) by a
     /// real share of what a scale-bound cost would have saved?
-    fn helped(p: &Probe, after: f64) -> bool {
+    fn helped(&self, p: &Probe, after: f64) -> bool {
         let r = (p.from - 1) as f64 / p.from as f64;
-        let saving = 1.0 - r * r;
-        (p.before - after) / p.before.max(1e-6) >= Self::HELPED_SHARE * saving
+        let saving = 1.0 - self.grown(r * r);
+        // At least HELPED_MIN: with a nearly flat cost (the 3DS on the
+        // GPU) the expected saving is tiny, and noise alone would read as
+        // help — the scene's own cost then stepped it to 1x.
+        (p.before - after) / p.before.max(1e-6) >= (Self::HELPED_SHARE * saving).max(Self::HELPED_MIN)
     }
 
     fn step_down(&mut self) {
@@ -246,7 +360,7 @@ impl AutoScale {
                     // No overload since, or clearly fewer frames skipped:
                     // the step helped; stay.
                     self.futile = 0;
-                } else if Self::helped(&p, p.sum / (p.n as f64)) {
+                } else if self.helped(&p, p.sum / (p.n as f64)) {
                     // The load fell, but not enough: scale-bound, go on.
                     if self.scale > 1 {
                         self.step_down();
@@ -288,7 +402,7 @@ impl AutoScale {
         // there earlier is the better guess. A wrong climb is caught by
         // the overload rules within seconds.
         let next = (self.scale + 1) as f64 / self.scale as f64;
-        let mut predicted = self.load * next * next;
+        let mut predicted = self.load * self.grown(next * next);
         if let Some(&s) = self.seen.get(self.scale as usize + 1) {
             if s.is_finite() {
                 predicted = predicted.min(s);
@@ -296,7 +410,7 @@ impl AutoScale {
         }
         // A stray catch-up now and then (a game loading data) doesn't
         // block climbing; only skipping near the step-down share does.
-        let calm = predicted < Self::TARGET && self.skip < Self::SKIP_MAX / 2.0;
+        let calm = predicted < self.target && self.skip < Self::SKIP_MAX / 2.0;
         self.cool = if calm { self.cool + 1 } else { 0 };
         if self.hot >= Self::HOT_FRAMES && self.scale > 1 && self.tolerant == 0 && self.probe.is_none() {
             self.step_down();
@@ -312,7 +426,7 @@ impl AutoScale {
     fn change(&mut self, to: u32) {
         // The new scale's cost is unknown until measured: assume the
         // pixel-count ratio so one sample doesn't trigger another step.
-        let r = (to * to) as f64 / (self.scale * self.scale) as f64;
+        let r = self.grown((to * to) as f64 / (self.scale * self.scale) as f64);
         self.load = (self.load * r).min(1.0);
         // The grace is for catching up the lag that caused a step DOWN; a
         // step up that overloads must be undone at once (DKR's 4x retry
@@ -434,8 +548,78 @@ fn unpack(v: u32) -> Pad {
 fn save_path(game: &Path) -> Option<PathBuf> {
     let data = std::fs::read(game).ok()?;
     let stem = game.file_stem().map_or("game".into(), |s| s.to_string_lossy().into_owned());
-    let dir = crate::settings::data_root()?.join("Emulators").join("N64").join("AruanNEX").join("saves");
-    Some(dir.join(format!("{stem}-{:08x}.sav", crc32fast::hash(&data))))
+    Some(save_root()?.join(format!("{stem}-{:08x}.sav", crc32fast::hash(&data))))
+}
+
+/// `<data>/Emulators/N64/AruanNEX/saves` — a temp folder under test, so
+/// a test session never writes the user's saves.
+fn save_root() -> Option<PathBuf> {
+    if cfg!(test) {
+        return Some(std::env::temp_dir().join(format!("aes-n64-test-saves-{}", std::process::id())));
+    }
+    Some(crate::settings::data_root()?.join("Emulators").join("N64").join("AruanNEX").join("saves"))
+}
+
+/// The upscaled pictures are drawn on the host GPU unless
+/// `AES_N64_RENDERER=software` (the software drawing is the reference,
+/// and the fallback without a usable GPU). The native picture — what the
+/// game sees in RDRAM — is the software rasterizer's either way.
+fn want_gpu() -> bool {
+    !std::env::var("AES_N64_RENDERER").is_ok_and(|v| v.eq_ignore_ascii_case("software"))
+}
+
+/// `<data>/Emulators/N64/AruanNEX/gpu_cache` — the driver's compiled
+/// kernels of the GPU renderer, kept between runs. Tests use a temp
+/// folder.
+pub fn gpu_cache_dir() -> PathBuf {
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("aes-n64-test-gpu-cache-{}", std::process::id()));
+    }
+    crate::settings::data_root()
+        .map(|p| p.join("Emulators").join("N64").join("AruanNEX").join("gpu_cache"))
+        .unwrap_or_else(|| std::env::temp_dir().join("aes-n64-gpu-cache"))
+}
+
+/// Share of the N64's frame work that grows with the internal scale on
+/// the GPU renderer (`AutoScale::with_cost`; software keeps the default
+/// pixel-bound model, `AutoScale::new`). The shadows are drawn and
+/// scanned out on the GPU; what grows on the worker is the picture's
+/// conversion for the screen (the read-back runs on the core's drawing
+/// thread).
+const GPU_DRAW_SHARE: f64 = 0.15;
+/// Climb under this predicted load on the GPU: the next scale costs
+/// nearly the same, so it may climb closer to the step-down threshold.
+const GPU_TARGET: f64 = 0.75;
+
+/// The worker's internal resolution: a fixed setting, or Auto with the
+/// cost model of the renderer drawing (a change of renderer starts Auto
+/// over).
+struct ScaleCtl {
+    auto: Option<AutoScale>,
+    gpu: bool,
+}
+
+impl ScaleCtl {
+    fn new() -> Self {
+        ScaleCtl { auto: None, gpu: false }
+    }
+
+    fn pick(&mut self, setting: u32, gpu: bool) -> u32 {
+        if gpu != self.gpu {
+            self.gpu = gpu;
+            self.auto = None;
+        }
+        if setting == AUTO {
+            self.auto
+                .get_or_insert_with(|| {
+                    if gpu { AutoScale::with_cost(2, GPU_DRAW_SHARE, GPU_TARGET) } else { AutoScale::new(2) }
+                })
+                .scale()
+        } else {
+            self.auto = None;
+            setting.max(1)
+        }
+    }
 }
 
 /// Save files another emulator left next to the ROM under the same
@@ -505,7 +689,10 @@ pub struct Session {
     vi_filters: Arc<AtomicBool>,
     /// The scale in use (follows the load under `AUTO`).
     active: Arc<AtomicU32>,
+    /// The upscaled pictures are drawn on the host GPU.
+    on_gpu: Arc<AtomicBool>,
     quick_slot: AtomicU8,
+    pak: Arc<PakShared>,
     pub gamepad: psx::Gamepad,
     worker: Option<JoinHandle<()>>,
 }
@@ -531,6 +718,18 @@ impl Session {
         let upscale = Arc::new(AtomicU32::new(1));
         let vi_filters = Arc::new(AtomicBool::new(true));
         let active = Arc::new(AtomicU32::new(1));
+        let on_gpu = Arc::new(AtomicBool::new(false));
+        let pak = Arc::new(PakShared::default());
+        // The GPU renderer's device and kernels get ready while the game
+        // loads.
+        if want_gpu() {
+            let _ = std::thread::Builder::new().name("aes-n64-gpu".into()).spawn(|| {
+                aruannex::n64::rdp::gpu::set_cache_dir(Some(gpu_cache_dir()));
+                if let Err(e) = aruannex::n64::rdp::gpu::warm_up() {
+                    xenia::session_log(&format!("n64: no GPU renderer: {e}"));
+                }
+            });
+        }
         let worker = {
             let w = Worker {
                 game: game.to_path_buf(),
@@ -549,6 +748,8 @@ impl Session {
                 upscale: upscale.clone(),
                 vi_filters: vi_filters.clone(),
                 active: active.clone(),
+                on_gpu: on_gpu.clone(),
+                pak: pak.clone(),
             };
             std::thread::Builder::new()
                 .name("aes-n64".into())
@@ -575,7 +776,9 @@ impl Session {
             upscale,
             vi_filters,
             active,
+            on_gpu,
             quick_slot: AtomicU8::new(1),
+            pak,
             gamepad: psx::Gamepad::new(),
             worker: Some(worker),
         })
@@ -619,6 +822,7 @@ impl Session {
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
         self.paused.store(false, Ordering::Relaxed);
+        self.pak.rumble.store(0, Ordering::Relaxed);
     }
 
     pub fn set_paused(&self, on: bool) -> bool {
@@ -649,6 +853,12 @@ impl Session {
         self.active.load(Ordering::Relaxed)
     }
 
+    /// The upscaled pictures are drawn on the host GPU (stats overlay; at
+    /// 1x nothing is upscaled, so it is false there).
+    pub fn gpu_active(&self) -> bool {
+        self.on_gpu.load(Ordering::Relaxed)
+    }
+
     /// The VI's anti-alias / divot / de-dither filters (on = accurate).
     pub fn set_vi_filters(&self, on: bool) {
         self.vi_filters.store(on, Ordering::Relaxed);
@@ -666,6 +876,29 @@ impl Session {
 
     pub fn set_turbo(&self, on: bool) {
         self.turbo.store(on, Ordering::Relaxed);
+    }
+
+    /// Port 1's accessory (`ACC_*`), switched live: the game sees the
+    /// old pak pulled and the new one inserted on its next controller
+    /// poll and identifies it again (most games re-check paks when they
+    /// next use one; some only at boot or in their options menu).
+    pub fn set_accessory(&self, choice: u8) {
+        self.pak.choice.store(choice.min(ACC_NONE), Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub fn accessory_choice(&self) -> u8 {
+        self.pak.choice.load(Ordering::Relaxed)
+    }
+
+    /// What is plugged into port 1 right now (Auto resolved).
+    pub fn accessory(&self) -> Accessory {
+        Accessory::from_code(self.pak.plugged.load(Ordering::Relaxed)).unwrap_or(Accessory::ControllerPak)
+    }
+
+    /// The Rumble Pak motor's level (0..1) over the last frames.
+    pub fn rumble_level(&self) -> f32 {
+        f32::from_bits(self.pak.rumble.load(Ordering::Relaxed))
     }
 
     pub fn request_state(&self, req: StateReq) {
@@ -728,7 +961,9 @@ impl Session {
             upscale: Arc::new(AtomicU32::new(1)),
             vi_filters: Arc::new(AtomicBool::new(true)),
             active: Arc::new(AtomicU32::new(1)),
+            on_gpu: Arc::new(AtomicBool::new(false)),
             quick_slot: AtomicU8::new(1),
+            pak: Arc::new(PakShared::default()),
             gamepad: psx::Gamepad::new(),
             worker: None,
         }
@@ -762,6 +997,8 @@ struct Worker {
     upscale: Arc<AtomicU32>,
     vi_filters: Arc<AtomicBool>,
     active: Arc<AtomicU32>,
+    on_gpu: Arc<AtomicBool>,
+    pak: Arc<PakShared>,
 }
 
 impl Worker {
@@ -830,6 +1067,20 @@ fn run(mut emu: N64, w: Worker) {
             }
         }
     }
+    // Auto is decided once, from the saves as loaded: a pak that fills
+    // up during play must not swap the accessory under the game.
+    let auto_pick = resolve_accessory(ACC_AUTO, emu.save_type(), emu.pak_in_use(0));
+    let mut meter = RumbleMeter::default();
+    if want_gpu() {
+        aruannex::n64::rdp::gpu::set_cache_dir(Some(gpu_cache_dir()));
+        match emu.set_renderer(n64::Renderer::Gpu) {
+            Ok(()) => xenia::session_log(&format!(
+                "n64: upscaled pictures on the GPU ({})",
+                emu.gpu_adapter().unwrap_or_default()
+            )),
+            Err(e) => xenia::session_log(&format!("n64: software renderer ({e})")),
+        }
+    }
     let audio: AudioQueue = Arc::new(Mutex::new(VecDeque::with_capacity(16384)));
     let _stream = psx::start_audio(audio.clone(), n64::AUDIO_HZ as f64);
     {
@@ -841,7 +1092,7 @@ fn run(mut emu: N64, w: Worker) {
     let mut scratch = Vec::new();
     let mut pacer = psx::Pacer::new();
     let mut vi_on = true;
-    let mut auto: Option<AutoScale> = None;
+    let mut scale_ctl = ScaleCtl::new();
     // Diagnostics (`AES_N64_AQLOG`): audio queue low point, underruns and
     // frames skipped while catching up, every 300 frames to session.log.
     let aq_log = std::env::var_os("AES_N64_AQLOG").is_some();
@@ -851,6 +1102,9 @@ fn run(mut emu: N64, w: Worker) {
         if let Some(req) = req {
             let msg = handle_state(&mut emu, &w.game, req);
             if matches!(req, StateReq::Load(_)) {
+                // The state's motor counts from its next frame on.
+                meter.clear();
+                w.pak.rumble.store(0, Ordering::Relaxed);
                 audio.lock().unwrap_or_else(|p| p.into_inner()).clear();
                 pacer.restart();
                 // Show the restored picture even while paused.
@@ -868,13 +1122,11 @@ fn run(mut emu: N64, w: Worker) {
         if w.reset_req.swap(false, Ordering::Relaxed) {
             emu.reset();
         }
-        let setting = w.upscale.load(Ordering::Relaxed);
-        let scale = if setting == AUTO {
-            auto.get_or_insert_with(|| AutoScale::new(2)).scale()
-        } else {
-            auto = None;
-            setting.max(1)
-        };
+        // The core falls back to software by itself if the GPU fails.
+        let on_gpu = emu.renderer() == n64::Renderer::Gpu;
+        let scale = scale_ctl.pick(w.upscale.load(Ordering::Relaxed), on_gpu);
+        // At 1x nothing is upscaled: the picture is the software one.
+        w.on_gpu.store(on_gpu && scale > 1, Ordering::Relaxed);
         if emu.upscale() != scale {
             emu.set_upscale(scale);
         }
@@ -884,7 +1136,19 @@ fn run(mut emu: N64, w: Worker) {
             emu.set_vi_filters(filters);
             vi_on = filters;
         }
+        // Port 1's accessory, live (a loaded state brings its own: the
+        // user's choice is put back in, which the game sees as a swap).
+        let want = match w.pak.choice.load(Ordering::Relaxed) {
+            ACC_AUTO => auto_pick,
+            c => resolve_accessory(c, emu.save_type(), false),
+        };
+        if emu.accessory(0) != want {
+            emu.set_accessory(0, want);
+        }
+        w.pak.plugged.store(want.code(), Ordering::Relaxed);
         if w.paused.load(Ordering::Relaxed) {
+            meter.clear();
+            w.pak.rumble.store(0, Ordering::Relaxed);
             pacer.restart();
             std::thread::sleep(Duration::from_millis(10));
             continue;
@@ -894,6 +1158,8 @@ fn run(mut emu: N64, w: Worker) {
         emu.set_inputs(inputs);
         let work_start = Instant::now();
         emu.run_frame();
+        let level = meter.push(emu.rumble_duty(0));
+        w.pak.rumble.store(level.to_bits(), Ordering::Relaxed);
         let samples = emu.take_audio();
         // The rate follows the video mode (and alternates per interlaced
         // field) — pacing at a fixed start-up rate made the game produce
@@ -942,7 +1208,7 @@ fn run(mut emu: N64, w: Worker) {
         // The pacing sleep sits between run_frame and publish: measure
         // the two work parts only.
         let work = work_start.elapsed().saturating_sub(slept);
-        if let Some(a) = auto.as_mut() {
+        if let Some(a) = scale_ctl.auto.as_mut() {
             let (from, probing) = (
                 a.scale,
                 a.probe.as_ref().map(|p| (p.before, p.sum / (p.n.max(1) as f64), p.skip_before, p.skipped as f64 / p.n.max(1) as f64, p.n)),
@@ -965,16 +1231,18 @@ fn run(mut emu: N64, w: Worker) {
             pushed += samples.len() / 2;
             if emu.frame_count() % 60 == 0 {
                 xenia::session_log(&format!(
-                    "n64 aq f={} qmin={aq_min} underrun={} padded={} skipped={skipped} pushed={pushed} wmax={:.1}ms rate={rate:.3} scale={scale}",
+                    "n64 aq f={} qmin={aq_min} underrun={} padded={} skipped={skipped} pushed={pushed} wmax={:.1}ms rate={rate:.3} scale={scale} {}",
                     emu.frame_count(),
                     psx::AUDIO_UNDERRUNS.swap(0, Ordering::Relaxed),
                     psx::AUDIO_PADDED.swap(0, Ordering::Relaxed),
                     wmax.as_secs_f64() * 1000.0,
+                    if on_gpu { "gpu" } else { "software" },
                 ));
                 (aq_min, skipped, pushed, wmax) = (usize::MAX, 0, 0, Duration::ZERO);
             }
         }
     }
+    w.pak.rumble.store(0, Ordering::Relaxed);
     flush_saves(&emu, save_file.as_ref(), &mut saved);
     w.status.lock().unwrap_or_else(|p| p.into_inner()).status = xenia::Status::Exited;
 }
@@ -1028,6 +1296,169 @@ mod tests {
             Pad { buttons: button::A, x: 0, y: -1, connected: true },
         ] {
             assert_eq!(unpack(pack(p)), p);
+        }
+    }
+
+    #[test]
+    fn gpu_cache_stays_out_of_the_user_data_in_tests() {
+        let d = gpu_cache_dir();
+        assert!(d.starts_with(std::env::temp_dir()), "{}", d.display());
+    }
+
+    /// Auto's cost model follows the renderer: on the GPU the next scale
+    /// is predicted to cost little more, so it climbs at loads where the
+    /// pixel-bound software model must not; a change of renderer starts
+    /// Auto over.
+    #[test]
+    fn auto_follows_the_renderer_cost_model() {
+        let mut c = ScaleCtl::new();
+        assert_eq!(c.pick(AUTO, true), 2);
+        assert!(c.auto.as_ref().is_some_and(|a| (a.share - GPU_DRAW_SHARE).abs() < 1e-9));
+        c.auto.as_mut().unwrap().scale = 3;
+        assert_eq!(c.pick(AUTO, false), 2, "renderer changed: Auto starts over");
+        assert!(c.auto.as_ref().is_some_and(|a| a.share == 1.0));
+        assert_eq!(c.pick(3, false), 3);
+        assert!(c.auto.is_none());
+        // At 0.45 of the budget the software model predicts 2x -> 3x at
+        // 0.45 * 2.25 = 1.01 (no climb); the GPU model 0.45 * 1.19 = 0.54.
+        let gpu = AutoScale::with_cost(2, GPU_DRAW_SHARE, GPU_TARGET);
+        let sw = AutoScale::new(2);
+        let next = 2.25;
+        assert!(0.45 * gpu.grown(next) < GPU_TARGET);
+        assert!(0.45 * sw.grown(next) > AutoScale::TARGET);
+    }
+
+    /// The worker's loop without the window: real pacing, real picture
+    /// conversion (`publish`), Auto with the GPU cost model, and an audio
+    /// sink draining the queue at the output rate on the wall clock
+    /// (silent; counts underruns). Prints every scale change and the
+    /// audio low points. `--ignored`; `AES_N64_GAMES` (default the local
+    /// collection), `AES_N64_SECONDS` per game (default 40). Writes
+    /// nothing outside the temp dir.
+    #[test]
+    #[ignore]
+    fn auto_climbs_on_the_gpu_with_clean_audio() {
+        let dir = std::env::var("AES_N64_GAMES").unwrap_or_else(|_| r"F:\Games\Consoles\Nintendo\N64".into());
+        let secs: u64 = std::env::var("AES_N64_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(40);
+        aruannex::n64::rdp::gpu::set_cache_dir(Some(gpu_cache_dir()));
+        for name in [
+            "Super Mario 64 (USA).zip",
+            "Banjo-Kazooie.zip",
+            "Conker's Bad Fur Day.zip",
+            "Diddy Kong Racing.zip",
+            "Legend of Zelda, The - Ocarina of Time (USA).zip",
+        ] {
+            // `AES_N64_ONLY=<part of a name>`, `AES_N64_FIXED=<scale>` (no
+            // Auto), `AES_N64_RENDERER=software` (comparisons).
+            if std::env::var("AES_N64_ONLY").is_ok_and(|o| !name.contains(o.as_str())) {
+                continue;
+            }
+            let fixed: u32 = std::env::var("AES_N64_FIXED").ok().and_then(|s| s.parse().ok()).unwrap_or(AUTO);
+            let path = Path::new(&dir).join(name);
+            let Ok(mut emu) = load(&path) else {
+                eprintln!("skipped: {name}");
+                continue;
+            };
+            if want_gpu()
+                && let Err(e) = emu.set_renderer(n64::Renderer::Gpu)
+            {
+                eprintln!("skipped: {e}");
+                return;
+            }
+            let audio: AudioQueue = Arc::new(Mutex::new(VecDeque::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let underruns = Arc::new(AtomicU32::new(0));
+            let low = Arc::new(AtomicU32::new(u32::MAX));
+            let sink = {
+                let (audio, stop, underruns, low) = (audio.clone(), stop.clone(), underruns.clone(), low.clone());
+                std::thread::spawn(move || {
+                    let t0 = Instant::now();
+                    let mut taken = 0u64;
+                    // Starts after the first 100 ms of lead, like a stream.
+                    std::thread::sleep(Duration::from_millis(100));
+                    while !stop.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(5));
+                        let want = (t0.elapsed().as_secs_f64() - 0.1) * n64::AUDIO_HZ as f64;
+                        let n = (want as u64).saturating_sub(taken);
+                        let mut q = audio.lock().unwrap();
+                        if (q.len() as u64) < n {
+                            underruns.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let k = (n as usize).min(q.len());
+                        q.drain(..k);
+                        taken += n;
+                        low.fetch_min(q.len() as u32, Ordering::Relaxed);
+                    }
+                })
+            };
+            let frames = Arc::new(Mutex::new(wgc::FrameSlot::default()));
+            let render = Arc::new(wgc::RenderShared::default());
+            let mut scratch = Vec::new();
+            let mut ctl = ScaleCtl::new();
+            let mut pacer = psx::Pacer::new();
+            let max_q = n64::AUDIO_HZ as usize * 15 / 100;
+            let (mut skipped, mut shown, mut top) = (0u32, 0u32, 1u32);
+            let mut changes = Vec::new();
+            let start = Instant::now();
+            let mut inputs = Inputs::default();
+            while start.elapsed().as_secs() < secs {
+                let f = emu.frame_count();
+                inputs.pads[0] = Pad {
+                    buttons: if f % 120 >= 100 { button::START | button::A } else { 0 },
+                    x: 0,
+                    y: 0,
+                    connected: true,
+                };
+                emu.set_inputs(inputs);
+                let scale = ctl.pick(fixed, emu.renderer() == n64::Renderer::Gpu);
+                if emu.upscale() != scale {
+                    changes.push(format!("{:.1}s {}x->{scale}x", start.elapsed().as_secs_f64(), emu.upscale()));
+                    emu.set_upscale(scale);
+                }
+                top = top.max(scale);
+                let work_start = Instant::now();
+                emu.run_frame();
+                let samples = emu.take_audio();
+                let rate = emu.refresh_rate();
+                let budget = Duration::from_secs_f64(1.0 / rate);
+                {
+                    let mut q = audio.lock().unwrap();
+                    psx::keep_audio_lead(&mut q, n64::AUDIO_HZ);
+                    for s in samples.chunks_exact(2) {
+                        q.push_back((s[0], s[1]));
+                    }
+                    while q.len() > max_q {
+                        q.pop_front();
+                    }
+                }
+                let pace = pacer.next(rate);
+                let mut slept = Duration::ZERO;
+                if !pace.wait.is_zero() {
+                    let t = Instant::now();
+                    std::thread::sleep(pace.wait);
+                    slept = t.elapsed();
+                }
+                if pace.show {
+                    let (px, w, h) = emu.framebuffer();
+                    psx::publish_frame(&frames, &render, px, w, h, &mut scratch, 4.0 / 3.0);
+                    shown += 1;
+                } else {
+                    skipped += 1;
+                }
+                let work = work_start.elapsed().saturating_sub(slept);
+                if let Some(a) = ctl.auto.as_mut() {
+                    a.frame(work, budget, !pace.show, pace.lag);
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+            sink.join().unwrap();
+            let load = ctl.auto.as_ref().map_or(0.0, |a| a.load());
+            eprintln!(
+                "{name}: final {}x (top {top}x), load {load:.2}, shown {shown}, skipped {skipped}, audio underruns {}, queue low {} samples; changes {changes:?}",
+                emu.upscale(),
+                underruns.load(Ordering::Relaxed),
+                low.load(Ordering::Relaxed),
+            );
         }
     }
 
@@ -1332,10 +1763,35 @@ mod tests {
     #[test]
     fn auto_scale_probe_judges_against_the_expected_saving() {
         let p = |from: u32, before: f64| Probe { from, before, skip_before: 0.0, left: 0, sum: 0.0, skipped: 0, n: 0 };
-        assert!(!AutoScale::helped(&p(3, 0.69), 0.65));
-        assert!(!AutoScale::helped(&p(4, 0.67), 0.66));
-        assert!(AutoScale::helped(&p(4, 1.84), 1.09));
-        assert!(AutoScale::helped(&p(2, 1.0), 0.6));
+        let a = AutoScale::new(1);
+        assert!(!a.helped(&p(3, 0.69), 0.65));
+        assert!(!a.helped(&p(4, 0.67), 0.66));
+        assert!(a.helped(&p(4, 1.84), 1.09));
+        assert!(a.helped(&p(2, 1.0), 0.6));
+    }
+
+    /// A core whose drawing is on the host GPU (`with_cost`, a small
+    /// share growing with the scale): light frames climb to the top
+    /// scale — the pixel-count estimate kept the 3DS at 1x for good — and
+    /// a step down that barely lowers the load is not scale-bound.
+    #[test]
+    fn auto_scale_with_a_flat_cost_climbs_to_the_top() {
+        let budget = Duration::from_secs_f64(1.0 / 60.0);
+        // ALBW's heavy scene on the GPU: ~6.5 ms of 16.7 at any scale.
+        let mut a = AutoScale::with_cost(1, 0.1, 0.55);
+        for _ in 0..2000 {
+            a.frame(budget.mul_f64(0.39), budget, false, Duration::ZERO);
+        }
+        assert_eq!(a.scale(), MAX_UPSCALE);
+        // The same frames with the pixel-count model never leave 1x.
+        let mut n = AutoScale::new(1);
+        for _ in 0..2000 {
+            n.frame(budget.mul_f64(0.39), budget, false, Duration::ZERO);
+        }
+        assert_eq!(n.scale(), 1);
+        let p = Probe { from: 4, before: 0.9, skip_before: 0.0, left: 0, sum: 0.0, skipped: 0, n: 0 };
+        assert!(!a.helped(&p, 0.86), "4% lower is noise, not what a scale-bound step saves");
+        assert!(a.helped(&p, 0.80), "11% lower is");
     }
 
     /// Conker's heavy scene at 4x: a quarter of the frames skipped. At 3x
@@ -1445,6 +1901,129 @@ mod tests {
             sibling_saves(&rom).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
         found.sort();
         assert_eq!(found, ["Game (USA).eeprom", "Game (USA).pak"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The game's own accessory choice wins over the section default;
+    /// unknown values fall back to it.
+    #[test]
+    fn accessory_choice_prefers_the_game() {
+        assert_eq!(accessory_choice(None, ACC_RUMBLE), ACC_RUMBLE);
+        assert_eq!(accessory_choice(Some(ACC_PAK), ACC_RUMBLE), ACC_PAK);
+        assert_eq!(accessory_choice(Some(ACC_AUTO), ACC_NONE), ACC_AUTO);
+        assert_eq!(accessory_choice(Some(9), ACC_NONE), ACC_NONE);
+        assert_eq!(accessory_choice(None, 9), ACC_NONE);
+    }
+
+    /// Auto = Rumble Pak, except for games that save on the Controller
+    /// Pak (no save chip, or notes already on the pak).
+    #[test]
+    fn auto_accessory_keeps_controller_pak_saves() {
+        assert_eq!(resolve_accessory(ACC_AUTO, SaveType::Eeprom4k, false), Accessory::RumblePak);
+        assert_eq!(resolve_accessory(ACC_AUTO, SaveType::None, false), Accessory::ControllerPak);
+        assert_eq!(resolve_accessory(ACC_AUTO, SaveType::Sram, true), Accessory::ControllerPak);
+        assert_eq!(resolve_accessory(ACC_PAK, SaveType::Sram, false), Accessory::ControllerPak);
+        assert_eq!(resolve_accessory(ACC_RUMBLE, SaveType::None, true), Accessory::RumblePak);
+        assert_eq!(resolve_accessory(ACC_NONE, SaveType::None, true), Accessory::None);
+    }
+
+    /// The meter averages the motor's on/off patterns into a strength and
+    /// lets a single short pulse through for a few frames.
+    #[test]
+    fn rumble_meter_turns_pulses_into_a_level() {
+        let mut m = RumbleMeter::default();
+        let mut last = 0.0;
+        for f in 0..16 {
+            last = m.push(if f % 2 == 0 { 1.0 } else { 0.0 });
+        }
+        assert!((last - 0.5).abs() < 1e-6);
+        m.clear();
+        assert!(m.push(1.0) > 0.0);
+        for _ in 0..RUMBLE_WINDOW - 1 {
+            assert!(m.push(0.0) > 0.0, "a one-frame pulse is felt");
+        }
+        assert_eq!(m.push(0.0), 0.0);
+        assert_eq!(m.push(7.0), 0.25, "duty is clamped");
+    }
+
+    /// Level → pad strength: off unless enabled and live (paused, view
+    /// hidden, unfocused or ended = still), a floor so weak duty is felt,
+    /// full at full duty, scaled by the user's strength.
+    #[test]
+    fn rumble_strength_maps_level_and_stops_when_not_live() {
+        assert_eq!(rumble_strength(1.0, true, 1.0, true), 1.0);
+        assert_eq!(rumble_strength(0.0, true, 1.0, true), 0.0);
+        assert_eq!(rumble_strength(0.005, true, 1.0, true), 0.0);
+        assert!((rumble_strength(0.25, true, 1.0, true) - 0.475).abs() < 1e-6);
+        assert!((rumble_strength(1.0, true, 0.5, true) - 0.5).abs() < 1e-6);
+        assert_eq!(rumble_strength(1.0, false, 1.0, true), 0.0, "disabled");
+        assert_eq!(rumble_strength(1.0, true, 1.0, false), 0.0, "paused / hidden / unfocused");
+        assert_eq!(rumble_strength(1.0, true, 0.0, true), 0.0);
+        assert_eq!(rumble_strength(f32::NAN, true, 1.0, true), 0.0);
+    }
+
+    /// Stopping a session drops the motor level at once (the pad must not
+    /// keep the last level while the worker winds down).
+    #[test]
+    fn stopping_the_session_stops_the_motor() {
+        let s = Session::dummy(PathBuf::from("oot.z64"));
+        s.pak.rumble.store(1.0f32.to_bits(), Ordering::Relaxed);
+        assert_eq!(s.rumble_level(), 1.0);
+        s.stop();
+        assert_eq!(s.rumble_level(), 0.0);
+        s.set_accessory(42);
+        assert_eq!(s.accessory_choice(), ACC_NONE);
+    }
+
+    /// Test sessions keep their battery saves out of the user's data.
+    #[test]
+    fn test_saves_stay_in_a_temp_folder() {
+        assert!(save_root().unwrap().starts_with(std::env::temp_dir()));
+    }
+
+    /// A real rumble game (skipped when absent): with the Rumble Pak in,
+    /// the session reports it plugged and the motor level comes through
+    /// once the game is played.
+    #[test]
+    #[ignore]
+    fn rumble_reaches_the_session_on_a_real_game() {
+        let game = PathBuf::from("F:/Games/Consoles/Nintendo/N64/Legend of Zelda, The - Ocarina of Time (USA).zip");
+        if !game.exists() {
+            eprintln!("skipped: {} not found", game.display());
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("aes_n64_rumble_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let copy = dir.join("oot.zip");
+        std::fs::copy(&game, &copy).unwrap();
+        let s = Session::start(&copy).unwrap();
+        s.set_accessory(ACC_RUMBLE);
+        s.set_turbo(true);
+        let (t, mut felt) = (Instant::now(), 0.0f32);
+        loop {
+            let f = s.frames().lock().unwrap().seq;
+            if f >= 5000 || t.elapsed() > Duration::from_secs(240) {
+                break;
+            }
+            let buttons = if f < 2400 {
+                match f % 60 {
+                    0..=4 => button::START,
+                    30..=34 => button::A,
+                    _ => 0,
+                }
+            } else {
+                button::A | if (f / 90) % 2 == 0 { button::D_LEFT } else { 0 } | if f % 300 < 3 { button::Z } else { 0 }
+            };
+            s.set_pad(Pad { buttons, connected: true, ..Pad::default() });
+            felt = felt.max(s.rumble_level());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(s.accessory(), Accessory::RumblePak);
+        assert!(felt > 0.0, "the game's motor never reached the session");
+        s.set_paused(true);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(s.rumble_level(), 0.0, "paused = still");
+        drop(s);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

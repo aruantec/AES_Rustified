@@ -111,6 +111,20 @@ enum CoverTex {
     Failed,
 }
 
+/// How long a cover file's signature is trusted before it is read from
+/// disk again. Stat-ing every visible cover every frame stalled
+/// scrolling (worse while the fetcher was writing covers to the same
+/// drive); a changed file still re-decodes within this window.
+const SIG_TTL: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Most cover textures uploaded per frame — a burst of finished decodes
+/// used to upload in one frame and hitch the scroll.
+const UPLOADS_PER_FRAME: usize = 6;
+
+/// Signature that never matches a real file: `invalidate_cover` stamps
+/// it so the cover re-decodes while the old texture keeps showing.
+const STALE_SIG: u64 = u64::MAX - 1;
+
 /// File-version signature for `File`/`Tag` covers — mtime+len mixed.
 /// A cover file re-saved after decode (the fetch ladder overwriting
 /// `.img`, an editor Save) must invalidate the cached texture, not
@@ -268,6 +282,13 @@ pub struct AlbumRow {
     cover_results: mpsc::Receiver<(CoverSrc, u64, Option<egui::ColorImage>)>,
     /// Sources already queued or being decoded — avoids duplicate jobs.
     cover_pending: HashSet<CoverSrc>,
+    /// Last signature read per cover file and when (`SIG_TTL`).
+    sig_cache: HashMap<CoverSrc, (u64, std::time::Instant)>,
+    /// New cover → the cover it replaced: shown until the new one has
+    /// decoded, so a swapped cover never flashes the placeholder.
+    stand_ins: HashMap<CoverSrc, CoverSrc>,
+    /// (frame number, textures uploaded in it) — `UPLOADS_PER_FRAME`.
+    uploads: (u64, usize),
     /// Set when a drop glide lands and `albums` was reordered; the app
     /// consumes it via `take_order_dirty` to persist the new order.
     order_dirty: bool,
@@ -394,6 +415,9 @@ impl AlbumRow {
             web_queue,
             cover_results,
             cover_pending: HashSet::new(),
+            sig_cache: HashMap::new(),
+            stand_ins: HashMap::new(),
+            uploads: (0, 0),
             order_dirty: false,
             editing: None,
             edit_text: String::new(),
@@ -474,13 +498,55 @@ impl AlbumRow {
 
     /// Drop one cached cover texture (e.g. after a tag edit changed a
     /// file's embedded art) so the next paint re-decodes it.
+    ///
+    /// The old texture keeps showing until the new decode lands — a
+    /// dropped texture flashed the placeholder in between.
     pub fn invalidate_cover(&mut self, src: &CoverSrc) {
-        self.textures.remove(src);
+        self.sig_cache.remove(src);
+        if let Some((_, sig)) = self.textures.get_mut(src) {
+            *sig = STALE_SIG;
+        }
+    }
+
+    /// `new` replaces `old` on a card: `old`'s texture stands in until
+    /// `new` has decoded.
+    pub fn stand_in(&mut self, new: &CoverSrc, old: &CoverSrc) {
+        if new != old {
+            self.stand_ins.insert(new.clone(), old.clone());
+        }
+    }
+
+    /// The decoded texture for `src` if there is one — never queues a
+    /// decode (stand-in lookups).
+    pub fn cached_tex(&self, src: &CoverSrc) -> Option<egui::TextureHandle> {
+        match self.textures.get(src) {
+            Some((CoverTex::Ready(t), _)) => Some(t.clone()),
+            _ => None,
+        }
+    }
+
+    /// `src`'s file signature, read from disk at most once per
+    /// `SIG_TTL`.
+    fn sig(&mut self, src: &CoverSrc) -> u64 {
+        if matches!(src, CoverSrc::Web(_)) {
+            return u64::MAX;
+        }
+        let now = std::time::Instant::now();
+        if let Some(&(sig, at)) = self.sig_cache.get(src) {
+            if now.duration_since(at) < SIG_TTL {
+                return sig;
+            }
+        }
+        let sig = cover_sig(src);
+        self.sig_cache.insert(src.clone(), (sig, now));
+        sig
     }
 
     /// Drop cached textures/fan state (e.g. after a rescan).
     pub fn reset(&mut self) {
         self.textures.clear();
+        self.sig_cache.clear();
+        self.stand_ins.clear();
         self.fans.clear();
         self.selected = -1;
         self.sel_dirs.clear();
@@ -879,18 +945,47 @@ impl AlbumRow {
     /// Upload covers the decode workers finished. Shared by the album
     /// row and the cover view so both see freshly decoded textures.
     fn drain_cover_results(&mut self, ctx: &egui::Context) {
-        while let Ok((src, sig, img)) = self.cover_results.try_recv() {
+        let frame = ctx.cumulative_frame_nr();
+        if self.uploads.0 != frame {
+            self.uploads = (frame, 0);
+        }
+        while self.uploads.1 < UPLOADS_PER_FRAME {
+            let Ok((src, sig, img)) = self.cover_results.try_recv() else {
+                return;
+            };
             self.cover_pending.remove(&src);
+            if !matches!(src, CoverSrc::Web(_)) {
+                self.sig_cache.insert(src.clone(), (sig, std::time::Instant::now()));
+            }
             let entry = match img {
-                Some(img) => CoverTex::Ready(crate::shared_tex::load_tex(
-                    ctx,
-                    format!("cover:{src:?}"),
-                    img,
-                    egui::TextureOptions::LINEAR,
-                )),
-                None => CoverTex::Failed,
+                Some(img) => {
+                    self.uploads.1 += 1;
+                    self.stand_ins.remove(&src);
+                    CoverTex::Ready(crate::shared_tex::load_tex(
+                        ctx,
+                        format!("cover:{src:?}"),
+                        img,
+                        egui::TextureOptions::LINEAR,
+                    ))
+                }
+                // A failed re-decode (the file caught mid-write) keeps
+                // the picture already shown; the next signature change
+                // decodes again.
+                None => match self.textures.get(&src) {
+                    Some((CoverTex::Ready(t), _)) => CoverTex::Ready(t.clone()),
+                    _ => CoverTex::Failed,
+                },
             };
             self.textures.insert(src, (entry, sig));
+        }
+        // Budget spent: the rest upload over the next frames.
+        ctx.request_repaint();
+    }
+
+    /// Queue `src` for decode unless it already is.
+    fn queue_cover(&mut self, src: &CoverSrc) {
+        if self.cover_pending.insert(src.clone()) {
+            self.submit_cover(src.clone());
         }
     }
 
@@ -915,22 +1010,29 @@ impl AlbumRow {
         src: &CoverSrc,
     ) -> Option<egui::TextureHandle> {
         self.drain_cover_results(ctx);
-        let sig = cover_sig(src);
+        let sig = self.sig(src);
         match self.textures.get(src) {
-            Some((CoverTex::Ready(t), s)) if *s == sig => return Some(t.clone()),
-            // The file changed since the last decode (or a stale
-            // Failed) — drop it and let the decode re-run below.
-            Some((_, s)) if *s != sig => {
-                self.textures.remove(src);
-                self.cover_pending.remove(src);
+            Some((CoverTex::Ready(t), s)) => {
+                let t = t.clone();
+                // The file changed since the last decode: re-decode,
+                // and keep showing the old picture until it lands.
+                if *s != sig {
+                    self.queue_cover(src);
+                    ctx.request_repaint();
+                }
+                return Some(t);
             }
-            _ => {}
+            Some((CoverTex::Failed, s)) if *s == sig => return None,
+            // A stale Failed — retry below.
+            Some((CoverTex::Failed, _)) => {
+                self.textures.remove(src);
+            }
+            None => {}
         }
-        if self.cover_pending.insert(src.clone()) {
-            self.submit_cover(src.clone());
-            ctx.request_repaint();
-        }
-        None
+        self.queue_cover(src);
+        ctx.request_repaint();
+        // The cover this one replaced shows until it has decoded.
+        self.stand_ins.get(src).and_then(|old| self.cached_tex(old))
     }
 
     /// Whether `src` failed to decode — callers fall back to another
@@ -938,7 +1040,7 @@ impl AlbumRow {
     pub fn cover_failed(&self, src: &CoverSrc) -> bool {
         matches!(
             self.textures.get(src),
-            Some((CoverTex::Failed, s)) if *s == cover_sig(src)
+            Some((CoverTex::Failed, s)) if Some(*s) == self.sig_cache.get(src).map(|c| c.0)
         )
     }
 
@@ -954,13 +1056,12 @@ impl AlbumRow {
             .skip(range.0)
         {
             for src in &album.covers {
-                let sig = cover_sig(src);
-                if matches!(self.textures.get(src), Some((_, s)) if *s == sig)
-                    || !self.cover_pending.insert(src.clone())
-                {
-                    continue;
+                let sig = self.sig(src);
+                // A changed file re-decodes; the old texture keeps
+                // showing meanwhile (no flash to the placeholder).
+                if !matches!(self.textures.get(src), Some((_, s)) if *s == sig) {
+                    self.queue_cover(src);
                 }
-                self.submit_cover(src.clone());
             }
         }
         if !self.cover_pending.is_empty() {
@@ -1056,7 +1157,10 @@ impl AlbumRow {
         // --- Input ---------------------------------------------------
         let resp = ui.interact(rect, ui.scope_id().with("album-row"), Sense::click());
         let pointer = ui.ctx().input(|i| i.pointer.latest_pos());
-        let scroll_delta = if pointer.map(|p| rect.contains(p)).unwrap_or(false) {
+        // An open combo box list or menu over the strip keeps the wheel.
+        let scroll_delta = if pointer
+            .is_some_and(|p| rect.contains(p) && crate::input_gate::pointer_free(ui.ctx(), ui.layer_id(), p))
+        {
             ui.ctx().input(|i| i.smooth_scroll_delta)
         } else {
             Vec2::ZERO
@@ -2310,6 +2414,166 @@ pub(crate) fn dashed_rect(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::{Path, PathBuf};
+
+    /// A fresh temp folder for cover files.
+    fn cover_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "aes_cover_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn write_png(path: &Path, side: u32, rgb: [u8; 3]) {
+        image::RgbImage::from_pixel(side, side, image::Rgb(rgb)).save(path).unwrap();
+    }
+
+    /// Advance egui one frame (the upload budget is per frame).
+    fn next_frame(ctx: &egui::Context) {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+        out.textures_delta.clear();
+    }
+
+    /// Polls `cover_tex` until `done` holds for its result, failing the
+    /// test if it ever returned no texture once one had been shown.
+    fn poll_cover(
+        row: &mut AlbumRow,
+        ctx: &egui::Context,
+        src: &CoverSrc,
+        mut done: impl FnMut(&egui::TextureHandle) -> bool,
+    ) -> egui::TextureHandle {
+        let mut shown = false;
+        for _ in 0..500 {
+            next_frame(ctx);
+            match row.cover_tex(ctx, src) {
+                Some(t) if done(&t) => return t,
+                Some(_) => shown = true,
+                None => assert!(!shown, "the cover flashed back to the placeholder"),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("cover never decoded");
+    }
+
+    /// A cover file rewritten in place (re-fetched art) keeps showing
+    /// the old picture until the new decode lands — dropping it
+    /// flashed the placeholder (the "items flicker" report).
+    #[test]
+    fn changed_cover_keeps_showing_until_redecoded() {
+        let dir = cover_dir("changed");
+        let p = dir.join("a.png");
+        write_png(&p, 8, [255, 0, 0]);
+        let src = CoverSrc::File(p.clone());
+        let (ctx, mut row) = (egui::Context::default(), AlbumRow::new());
+        let old = poll_cover(&mut row, &ctx, &src, |_| true);
+        write_png(&p, 16, [0, 0, 255]);
+        row.invalidate_cover(&src);
+        assert_eq!(row.cover_tex(&ctx, &src).map(|t| t.id()), Some(old.id()), "old picture stays");
+        let _ = poll_cover(&mut row, &ctx, &src, |t| t.id() != old.id());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A card switching to a newly fetched cover shows its previous
+    /// cover until the new one has decoded.
+    #[test]
+    fn swapped_cover_stands_in_until_decoded() {
+        let dir = cover_dir("swap");
+        let (a, b) = (dir.join("a.png"), dir.join("b.png"));
+        write_png(&a, 8, [255, 0, 0]);
+        write_png(&b, 16, [0, 255, 0]);
+        let (sa, sb) = (CoverSrc::File(a), CoverSrc::File(b));
+        let (ctx, mut row) = (egui::Context::default(), AlbumRow::new());
+        let old = poll_cover(&mut row, &ctx, &sa, |_| true);
+        row.stand_in(&sb, &sa);
+        assert_eq!(row.cover_tex(&ctx, &sb).map(|t| t.id()), Some(old.id()), "previous cover stands in");
+        let _ = poll_cover(&mut row, &ctx, &sb, |t| t.id() != old.id());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A re-decode that fails (the file caught mid-write) keeps the
+    /// picture already on screen.
+    #[test]
+    fn failed_redecode_keeps_the_picture() {
+        let dir = cover_dir("fail");
+        let p = dir.join("a.png");
+        write_png(&p, 8, [255, 0, 0]);
+        let src = CoverSrc::File(p.clone());
+        let (ctx, mut row) = (egui::Context::default(), AlbumRow::new());
+        let old = poll_cover(&mut row, &ctx, &src, |_| true);
+        std::fs::write(&p, b"not a picture").unwrap();
+        row.invalidate_cover(&src);
+        for _ in 0..100 {
+            next_frame(&ctx);
+            assert_eq!(row.cover_tex(&ctx, &src).map(|t| t.id()), Some(old.id()));
+            if row.cover_pending.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(row.cover_pending.is_empty(), "the re-decode ran");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Cover signatures are cached: an unchanged frame never stats the
+    /// file again (per-frame stats of every visible cover lagged
+    /// scrolling). A vanished file is only noticed after `SIG_TTL`.
+    #[test]
+    fn cover_signatures_are_not_read_every_frame() {
+        let dir = cover_dir("sig");
+        let p = dir.join("a.png");
+        write_png(&p, 8, [255, 0, 0]);
+        let src = CoverSrc::File(p.clone());
+        let (ctx, mut row) = (egui::Context::default(), AlbumRow::new());
+        let old = poll_cover(&mut row, &ctx, &src, |_| true);
+        std::fs::remove_file(&p).unwrap();
+        for _ in 0..20 {
+            assert_eq!(row.cover_tex(&ctx, &src).map(|t| t.id()), Some(old.id()));
+        }
+        assert!(row.cover_pending.is_empty(), "no re-decode inside the TTL");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A burst of finished decodes uploads over several frames, never
+    /// more than `UPLOADS_PER_FRAME` at once (a one-frame burst hitched
+    /// the scroll).
+    #[test]
+    fn cover_uploads_are_spread_over_frames() {
+        let dir = cover_dir("burst");
+        let srcs: Vec<CoverSrc> = (0..20)
+            .map(|i| {
+                let p = dir.join(format!("{i}.png"));
+                write_png(&p, 8, [i as u8 * 10, 0, 0]);
+                CoverSrc::File(p)
+            })
+            .collect();
+        let (ctx, mut row) = (egui::Context::default(), AlbumRow::new());
+        for s in &srcs {
+            row.queue_cover(s);
+        }
+        // Let every decode finish before the first drain.
+        for _ in 0..500 {
+            if row.cover_queue.0.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let ready = |row: &AlbumRow| srcs.iter().filter(|s| row.cached_tex(s).is_some()).count();
+        let mut frames = 0;
+        while ready(&row) < srcs.len() {
+            next_frame(&ctx);
+            let before = ready(&row);
+            row.drain_cover_results(&ctx);
+            assert!(ready(&row) - before <= UPLOADS_PER_FRAME, "too many uploads in one frame");
+            frames += 1;
+            assert!(frames < 500, "covers never all uploaded");
+        }
+        assert!(frames >= srcs.len().div_ceil(UPLOADS_PER_FRAME), "spread over frames");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     /// The filtered-open regression: `selected` indexes the SHOWN
     /// (possibly filter-cloned) list — Enter must resolve through

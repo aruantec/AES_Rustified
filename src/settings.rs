@@ -146,6 +146,16 @@ pub struct Effects {
     pub show_album_title_bar: bool,
 }
 
+/// The background shader used when none is chosen.
+pub const DEFAULT_SHADERTOY: &str = "ElectricGalaxy";
+
+/// No background shader chosen (an empty name): the default one.
+fn unset_shadertoy_to_default(e: &mut Effects) {
+    if e.shadertoy.trim().is_empty() {
+        e.shadertoy = DEFAULT_SHADERTOY.to_string();
+    }
+}
+
 impl Default for Effects {
     fn default() -> Self {
         Self {
@@ -155,8 +165,7 @@ impl Default for Effects {
             show_edge_border: false,
             animate_title: true,
             show_shadertoy: true,
-            // EnsureDefaultSelectedShaderToy prefers this name.
-            shadertoy: "AnimatedBackground".to_string(),
+            shadertoy: DEFAULT_SHADERTOY.to_string(),
             show_album_title_bar: true,
         }
     }
@@ -478,6 +487,11 @@ pub struct Emulation {
     /// `EmulationSectionConfiguration.DefaultHandlerId`) — which
     /// configured handler launches games for that console.
     pub default_handlers: std::collections::BTreeMap<String, String>,
+    /// The 3DS screen layout for every game, built-in core and RetroArch
+    /// alike (low bits = `retro_layout::Layout` index, bit 7 = screens
+    /// swapped). Once picked it stays — it used to be per game and
+    /// looked reset whenever another game started.
+    pub three_ds_layout: u8,
     /// Selected 3DS Libretro core id — handed to RetroArch via `-L`.
     /// Empty means the first installed core by display name is the
     /// default.
@@ -649,6 +663,19 @@ pub struct RenderOpts {
     /// Resolution" context menu). Separate from `internal_scale`, which
     /// is the PSX host-GPU scale.
     pub n64_upscale: u8,
+    /// Nintendo 3DS internal resolution (embedded AruanNEX): 0 = Auto
+    /// (the default — the highest scale the load allows), 1..=4 fixed
+    /// (the 3DS "Internal Resolution" context menu).
+    pub n3ds_upscale: u8,
+    /// N64 port 1 accessory, the section default (`n64::ACC_*`: 0 Auto
+    /// = Rumble Pak unless the game saves on the Controller Pak, 1
+    /// Controller Pak, 2 Rumble Pak, 3 None); a game's own choice in its
+    /// `.meta` wins (the capture menu's "Accessory").
+    pub n64_accessory: u8,
+    /// Rumble Pak → gamepad vibration (on by default) and its strength
+    /// (0..1).
+    pub n64_rumble: bool,
+    pub n64_rumble_strength: f32,
 }
 
 impl Default for RenderOpts {
@@ -675,6 +702,10 @@ impl Default for RenderOpts {
             pgxp: false,
             vi_filters: true,
             n64_upscale: 0,
+            n3ds_upscale: 0,
+            n64_accessory: 0,
+            n64_rumble: true,
+            n64_rumble_strength: 1.0,
         }
     }
 }
@@ -698,6 +729,7 @@ impl Default for Emulation {
             games: Default::default(),
             section_order: Default::default(),
             default_handlers: Default::default(),
+            three_ds_layout: 0,
             selected_3ds_core: String::new(),
             selected_n64_core: String::new(),
             selected_nes_core: String::new(),
@@ -738,6 +770,8 @@ impl Default for Equalizer {
 pub struct Updates {
     pub check_on_start: bool,
     pub skipped_version: Option<String>,
+    /// Pre-releases count as updates and get their own list.
+    pub include_prereleases: bool,
 }
 
 impl Default for Updates {
@@ -745,6 +779,7 @@ impl Default for Updates {
         Self {
             check_on_start: true,
             skipped_version: None,
+            include_prereleases: false,
         }
     }
 }
@@ -872,6 +907,7 @@ pub fn load() -> Settings {
             s
         }
     };
+    unset_shadertoy_to_default(&mut settings.effects);
     settings.scale_factor_persisted = serde_json::from_str::<serde_json::Value>(&text)
         .ok()
         .and_then(|v| v.get("Ui")?.get("ScaleFactor").cloned())
@@ -919,6 +955,26 @@ pub fn save(settings: &Settings) {
 
 #[cfg(test)]
 mod tests {
+    /// ElectricGalaxy is the background shader whenever none is set:
+    /// fresh settings, a settings file without the field, or an empty
+    /// name. A saved choice stays.
+    #[test]
+    fn electric_galaxy_is_the_default_shadertoy() {
+        assert_eq!(super::DEFAULT_SHADERTOY, "ElectricGalaxy");
+        assert_eq!(super::Effects::default().shadertoy, "ElectricGalaxy");
+        let missing: super::Effects = serde_json::from_str("{}").unwrap();
+        assert_eq!(missing.shadertoy, "ElectricGalaxy");
+        let mut empty: super::Effects = serde_json::from_str(r#"{"Shadertoy": ""}"#).unwrap();
+        super::unset_shadertoy_to_default(&mut empty);
+        assert_eq!(empty.shadertoy, "ElectricGalaxy");
+        let mut chosen: super::Effects = serde_json::from_str(r#"{"Shadertoy": "AnimatedBackground"}"#).unwrap();
+        super::unset_shadertoy_to_default(&mut chosen);
+        assert_eq!(chosen.shadertoy, "AnimatedBackground");
+        assert!(
+            crate::shadertoy::EMBEDDED.iter().any(|(n, _)| *n == super::DEFAULT_SHADERTOY),
+            "the default ships with the app"
+        );
+    }
     use super::*;
 
     /// N64 internal resolution defaults to Auto — for fresh settings
@@ -932,6 +988,36 @@ mod tests {
         let old: RenderOpts = serde_json::from_str(r#"{"InternalScale": 4}"#).unwrap();
         assert_eq!(old.n64_upscale, 0);
         assert_eq!(old.internal_scale, 4);
+    }
+
+    /// N64 accessory + vibration: Auto, on at full strength for fresh
+    /// settings and for files written before the options existed.
+    #[test]
+    fn n64_rumble_defaults_on_and_auto_accessory() {
+        let old: RenderOpts = serde_json::from_str(r#"{"N64Upscale": 2}"#).unwrap();
+        assert_eq!((old.n64_accessory, old.n64_rumble, old.n64_rumble_strength), (0, true, 1.0));
+        let mut r = RenderOpts::default();
+        r.n64_accessory = 1;
+        r.n64_rumble = false;
+        r.n64_rumble_strength = 0.4;
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(json.contains("\"N64Accessory\":1") && json.contains("\"N64Rumble\":false"));
+        let back: RenderOpts = serde_json::from_str(&json).unwrap();
+        assert_eq!((back.n64_accessory, back.n64_rumble, back.n64_rumble_strength), (1, false, 0.4));
+    }
+
+    /// 3DS internal resolution: Auto by default and for files written
+    /// before the option existed; persisted on its own key.
+    #[test]
+    fn n3ds_upscale_defaults_to_auto() {
+        assert_eq!(RenderOpts::default().n3ds_upscale, 0);
+        let old: RenderOpts = serde_json::from_str(r#"{"N64Upscale": 3}"#).unwrap();
+        assert_eq!((old.n3ds_upscale, old.n64_upscale), (0, 3));
+        let mut r = RenderOpts::default();
+        r.n3ds_upscale = 2;
+        let back: RenderOpts = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(back.n3ds_upscale, 2);
+        assert!(serde_json::to_string(&r).unwrap().contains("\"N3dsUpscale\":2"));
     }
 
     /// Clean (JINC2 for 3D, sharp bilinear for text/sprites) is the

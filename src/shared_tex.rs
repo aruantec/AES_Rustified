@@ -61,12 +61,12 @@ pub(crate) fn load_tex(
     };
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let _ = ctx;
-        let mgr = MAIN_TEX
-            .read()
-            .unwrap()
-            .clone()
-            .expect("shared_tex::register before load_tex");
+        // No main context registered (tests, a context of its own):
+        // nothing to share with, so a plain upload on `ctx` — the cover
+        // tests' fresh contexts panicked here on Linux CI.
+        let Some(mgr) = MAIN_TEX.read().unwrap().clone() else {
+            return ctx.load_texture(name, img, options);
+        };
         let id = mgr
             .write()
             .alloc(name.into(), img.clone().into(), options);
@@ -106,4 +106,23 @@ pub(crate) fn is_allocated(id: &egui::TextureId) -> bool {
 pub(crate) fn disable() {
     DISABLED.store(true, Ordering::Relaxed);
     PENDING.lock().unwrap().clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Without a registered main context (every unit test's fresh
+    /// context) a texture still loads on the caller's context. On
+    /// Linux this used to panic ("register before load_tex") and broke
+    /// the cover tests on CI.
+    #[test]
+    fn loads_without_a_registered_main_context() {
+        let ctx = egui::Context::default();
+        let img = egui::ColorImage::filled([2, 2], egui::Color32::RED);
+        let tex = load_tex(&ctx, "t", img, egui::TextureOptions::LINEAR);
+        assert_eq!(tex.size(), [2, 2]);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+        out.textures_delta.clear();
+    }
 }

@@ -1396,6 +1396,243 @@ mod tests {
         assert!(failed.is_empty(), "GPU pipeline failures: {failed:?}");
     }
 
+    /// Renders the embedded shader `name` over a flat mid-grey source
+    /// into a `w`x`h` target and returns the BGRA pixels, row by row.
+    fn render_embedded(name: &str, w: u32, h: u32) -> Vec<[u8; 4]> {
+        let inst = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = block_on(inst.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .expect("no wgpu adapter");
+        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+            .expect("no wgpu device");
+        let entry = |binding, ty, visibility| wgpu::BindGroupLayoutEntry { binding, visibility, ty, count: None };
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[
+                entry(
+                    0,
+                    wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ),
+                entry(
+                    1,
+                    wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    wgpu::ShaderStages::FRAGMENT,
+                ),
+                entry(
+                    2,
+                    wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    wgpu::ShaderStages::FRAGMENT,
+                ),
+            ],
+        });
+        let src = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &src,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[160u8; 8 * 8 * 4],
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(32), rows_per_image: Some(8) },
+            src.size(),
+        );
+        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: std::mem::size_of::<super::Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let (fw, fh) = (w as f32, h as f32);
+        queue.write_buffer(
+            &uniforms,
+            0,
+            bytemuck::bytes_of(&super::Uniforms {
+                texture_size: [8.0, 8.0],
+                input_size: [8.0, 8.0],
+                output_size: [fw, fh],
+                frame_count: 60.0,
+                frame_direction: 1.0,
+                brightness: 1.0,
+                saturation: 1.0,
+                _pad0: [0.0; 2],
+                tint: [1.0; 4],
+                dest: [0.0, 0.0, fw, fh],
+                viewport: [fw, fh],
+                uv_off: [0.0, 0.0],
+                uv_scale: [1.0, 1.0],
+                fade: 1.0,
+                _pad: 0.0,
+            }),
+        );
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let src_view = src.create_view(&Default::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&src_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
+            ],
+        });
+        let glsl = super::EMBEDDED.iter().find(|(n, _)| *n == name).expect("embedded shader").1;
+        let fs = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(super::translate(glsl).expect("translates").into()),
+        });
+        let vs = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(super::VS_WGSL.into()),
+        });
+        let format = wgpu::TextureFormat::Bgra8Unorm;
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: None,
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &vs,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &fs,
+                entry_point: Some("main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let row = (w * 4).div_ceil(256) * 256;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: (row * h) as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations::default(),
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipe);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) },
+            },
+            target.size(),
+        );
+        queue.submit([enc.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        readback.map_async(wgpu::MapMode::Read, .., move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let data = readback.get_mapped_range(..).unwrap();
+        let mut px = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let o = (y * row + x * 4) as usize;
+                px.push([data[o], data[o + 1], data[o + 2], data[o + 3]]);
+            }
+        }
+        px
+    }
+
+    /// CRT_TV's dark border is equally wide on all four sides of a wide
+    /// picture. It used to be shaped in stretched 0..1 coordinates, so
+    /// on a 16:9-ish screen the top and bottom fell off over half the
+    /// pixels the left and right did and looked cut off.
+    #[test]
+    fn crt_tv_border_is_even_on_every_side() {
+        let _gpu_guard = crate::emulation::wgc::GPU_TEST_LOCK.lock().unwrap();
+        let (w, h) = (480u32, 240u32);
+        let px = render_embedded("CRT_TV", w, h);
+        let luma = |x: u32, y: u32| {
+            let p = px[(y * w + x) as usize];
+            p[0] as f32 + p[1] as f32 + p[2] as f32
+        };
+        let centre = luma(w / 2, h / 2);
+        assert!(centre > 60.0, "the picture shows: {centre}");
+        // Pixels from each edge (along the middle lines) until the
+        // picture reaches a tenth of the centre's brightness.
+        let lit = |v: f32| v > centre * 0.1;
+        let left = (0..w).find(|&x| lit(luma(x, h / 2))).unwrap();
+        let right = (0..w).find(|&x| lit(luma(w - 1 - x, h / 2))).unwrap();
+        let top = (0..h).find(|&y| lit(luma(w / 2, y))).unwrap();
+        let bottom = (0..h).find(|&y| lit(luma(w / 2, h - 1 - y))).unwrap();
+        let sides = [left, right, top, bottom];
+        let (lo, hi) = (*sides.iter().min().unwrap(), *sides.iter().max().unwrap());
+        assert!(hi - lo <= 2, "border widths left/right/top/bottom = {sides:?}");
+        assert!(lo >= 3, "there is a border: {sides:?}");
+    }
+
     /// The PSX host-GPU path feeds the named-shader pipelines through
     /// `callback_tex` + `view_bind_group` — regression for "the
     /// overlay-shader combobox does nothing on PSX" (its scanout used

@@ -11,6 +11,7 @@ mod emulation;
 mod equalizer;
 mod exe_icon;
 mod icons;
+mod input_gate;
 mod library;
 mod logo;
 mod meta_cache;
@@ -630,6 +631,25 @@ mod win_dpi_defer {
 /// so one rides along as a companion — sent AFTER Fullscreen so it sees
 /// the new state (`window.fullscreen()` flips synchronously). The window
 /// is already borderless, so `Decorations(false)` itself changes nothing.
+/// What the title bar's fullscreen button enters.
+#[derive(Debug, PartialEq)]
+enum FsTarget {
+    EmuGame,
+    DecompGame,
+    Window,
+}
+
+/// With a game on screen in its view, the title bar's fullscreen button
+/// does what a double-click on the picture does — the GAME goes
+/// fullscreen, not the app UI. Anywhere else it fullscreens the window.
+fn fullscreen_target(view: View, emu_shown: bool, decomp_shown: bool) -> FsTarget {
+    match view {
+        View::Emulation if emu_shown => FsTarget::EmuGame,
+        View::Recomp if decomp_shown => FsTarget::DecompGame,
+        _ => FsTarget::Window,
+    }
+}
+
 pub(crate) fn set_fullscreen(ctx: &egui::Context, on: bool) {
     if on {
         let from = ctx.input(|i| i.viewport().outer_rect);
@@ -2070,7 +2090,7 @@ impl AesRustApp {
                 check_rx: settings
                     .updates
                     .check_on_start
-                    .then(updater::spawn_latest),
+                    .then(|| updater::spawn_latest(settings.updates.include_prereleases)),
                 ..Default::default()
             },
             settings,
@@ -2793,6 +2813,7 @@ impl eframe::App for AesRustApp {
     }
 
     fn on_exit(&mut self) {
+        self.emu.stop_rumble();
         settings::save(&self.settings);
     }
 }
@@ -3049,6 +3070,7 @@ impl AesRustApp {
         // Set by the title-bar's fullscreen-exit button — consumed
         // after the frame to open the exit confirmation.
         let mut fs_exit_req = false;
+        let mut fs_enter_req = false;
         let mut gear_clicked = false;
 
         // Album scan results stream in on a background thread — each
@@ -3715,6 +3737,7 @@ impl AesRustApp {
             s,
             resize_exclude,
             &mut fs_exit_req,
+            &mut fs_enter_req,
             |ui| {
                 // Right-click menu like Lacrima's view context menu —
                 // suppressed over the albums strip, which has its own.
@@ -6095,6 +6118,15 @@ impl AesRustApp {
         if fs_exit_req {
             fs_exit.begin(ui.ctx());
         }
+        if fs_enter_req {
+            let emu_shown = emu.session.is_some() && !emu.viewport_dismissed;
+            let decomp_shown = decomp.session.is_some() && !decomp.viewport_dismissed;
+            match fullscreen_target(nav.target(), emu_shown, decomp_shown) {
+                FsTarget::EmuGame => emu.toggle_fullscreen(),
+                FsTarget::DecompGame => decomp.toggle_fullscreen(),
+                FsTarget::Window => set_fullscreen(ui.ctx(), true),
+            }
+        }
         if back_clicked || esc_back {
             if self.url_prompt.is_open() {
                 self.url_prompt.dismiss();
@@ -6261,6 +6293,7 @@ fn lacrima_window_frame(
     scale: f32,
     resize_exclude: Option<Rect>,
     fs_exit_req: &mut bool,
+    fs_enter_req: &mut bool,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
     let ctx = ui.ctx().clone();
@@ -6561,10 +6594,12 @@ fn lacrima_window_frame(
                         if title_button(ui, kind, scale).clicked() {
                             // Exiting fullscreen goes through the
                             // confirmation prompt like Esc does.
+                            // Entering is the caller's: with a game on
+                            // screen it goes game-fullscreen instead.
                             if is_fullscreen {
                                 *fs_exit_req = true;
                             } else {
-                                set_fullscreen(&ctx, true);
+                                *fs_enter_req = true;
                             }
                         }
                     }
@@ -8113,7 +8148,7 @@ fn settings_overlay(
     painter.text(
         Pos2::new(body_panel.max.x - 24.0 * scale, panel.max.y - 26.0 * scale),
         Align2::RIGHT_CENTER,
-        env!("CARGO_PKG_VERSION"),
+        updater::current_version(),
         FontId::proportional(16.0 * scale),
         Color32::from_gray(200).gamma_multiply(t),
     );
@@ -9892,7 +9927,11 @@ fn flat_button(
         .rect
         .width();
     let rect = Rect::from_min_size(origin, Vec2::new(tw + 30.0 * s, 30.0 * s));
-    let resp = ui.interact(rect, ui.scope_id().with(("tool-btn", label)), Sense::click());
+    // The origin is part of the id: cards repeat labels ("Set default" on
+    // the built-in row and the RetroArch row), and a shared id let only the
+    // last button register its rect -- clicks landed on the wrong one.
+    let at = (origin.x.round() as i32, origin.y.round() as i32);
+    let resp = ui.interact(rect, ui.scope_id().with(("tool-btn", label, at)), Sense::click());
     let fill = if !enabled {
         bg.gamma_multiply(0.35)
     } else if resp.is_pointer_button_down_on() {
@@ -10045,7 +10084,7 @@ fn ui_tab_updates(
     );
     if clicked {
         upd.rels_rx = Some(updater::spawn_list());
-        upd.check_rx = Some(updater::spawn_latest());
+        upd.check_rx = Some(updater::spawn_latest(settings.updates.include_prereleases));
         ui.ctx().request_repaint();
     }
     y += 48.0 * s;
@@ -10067,6 +10106,29 @@ fn ui_tab_updates(
     toggle_switch(ui, sw, "upd-on-start", &mut settings.updates.check_on_start, t);
     if settings.updates.check_on_start != was {
         settings::save(settings);
+    }
+    y += 42.0 * s;
+
+    // "Include pre-releases": they count as updates (startup prompt,
+    // Update button) and list in their own section below.
+    painter.text(
+        Pos2::new(x, y + 4.0 * s),
+        Align2::LEFT_CENTER,
+        "Include pre-releases",
+        FontId::proportional(16.0 * s),
+        whitesmoke.gamma_multiply(t),
+    );
+    let sw = sw.translate(Vec2::new(0.0, y - sw.min.y - 2.0 * s));
+    let was = settings.updates.include_prereleases;
+    toggle_switch(ui, sw, "upd-pre", &mut settings.updates.include_prereleases, t);
+    if settings.updates.include_prereleases != was {
+        settings::save(settings);
+        // The offered update depends on the toggle: check again.
+        upd.latest = None;
+        if !busy {
+            upd.check_rx = Some(updater::spawn_latest(settings.updates.include_prereleases));
+        }
+        ui.ctx().request_repaint();
     }
     y += 42.0 * s;
 
@@ -10101,30 +10163,36 @@ fn ui_tab_updates(
         y += 46.0 * s;
     }
 
-    // Releases list — stable + pre; Update for newer, Revert for
-    // older, Installed for the running build.
-    painter.text(
-        Pos2::new(x, y),
-        Align2::LEFT_TOP,
-        "RELEASES",
-        FontId::proportional(13.0 * s),
-        darkgray.gamma_multiply(t),
-    );
-    y += 24.0 * s;
-    painter.line_segment(
-        [Pos2::new(x, y), Pos2::new(right, y)],
-        Stroke::new(1.0, Color32::from_gray(45).gamma_multiply(t)),
-    );
-    y += 12.0 * s;
-
-    if let Some(err) = &upd.rels_err {
+    // Section headers + rules: "RELEASES", and "PRE-RELEASES" while
+    // they are included.
+    let header = |y: &mut f32, title: &str| {
+        painter.text(
+            Pos2::new(x, *y),
+            Align2::LEFT_TOP,
+            title,
+            FontId::proportional(13.0 * s),
+            darkgray.gamma_multiply(t),
+        );
+        *y += 24.0 * s;
+        painter.line_segment(
+            [Pos2::new(x, *y), Pos2::new(right, *y)],
+            Stroke::new(1.0, Color32::from_gray(45).gamma_multiply(t)),
+        );
+        *y += 12.0 * s;
+    };
+    let status = |y: f32, text: &str, color: Color32| {
         painter.text(
             Pos2::new(x, y + 8.0 * s),
             Align2::LEFT_TOP,
-            &format!("Couldn't fetch releases: {err}"),
+            text,
             FontId::proportional(14.0 * s),
-            Color32::from_rgb(0xE0, 0x70, 0x70).gamma_multiply(t),
+            color.gamma_multiply(t),
         );
+    };
+    header(&mut y, "RELEASES");
+
+    if let Some(err) = &upd.rels_err {
+        status(y, &format!("Couldn't fetch releases: {err}"), Color32::from_rgb(0xE0, 0x70, 0x70));
         let (clicked, _) = flat_button(
             ui,
             Pos2::new(x, y + 40.0 * s),
@@ -10142,43 +10210,94 @@ fn ui_tab_updates(
         return;
     }
     let Some(releases) = &upd.releases else {
-        painter.text(
-            Pos2::new(x, y + 8.0 * s),
-            Align2::LEFT_TOP,
-            "Fetching releases…",
-            FontId::proportional(14.0 * s),
-            darkgray.gamma_multiply(t),
-        );
+        status(y, "Fetching releases…", darkgray);
         return;
     };
-    if releases.is_empty() {
-        painter.text(
-            Pos2::new(x, y + 8.0 * s),
-            Align2::LEFT_TOP,
-            "No releases published yet.",
-            FontId::proportional(14.0 * s),
-            darkgray.gamma_multiply(t),
-        );
-        return;
-    }
+    let include_pre = settings.updates.include_prereleases;
+    let all = updater::sorted_newest_first(releases);
+    let (pre, stable): (Vec<_>, Vec<_>) = all.into_iter().partition(|r| r.prerelease);
 
+    // Rows that fit, shared between the two lists: the pre-release list
+    // keeps up to half when both are long.
+    let row_h = 38.0 * s;
+    let bottom = panel.max.y - 90.0 * s;
+    let section_h = 36.0 * s + row_h;
+    let (stable_rows, pre_rows) = release_rows(
+        ((bottom - y) / row_h).max(0.0) as usize,
+        ((bottom - y - section_h) / row_h).max(0.0) as usize,
+        stable.len(),
+        if include_pre { Some(pre.len()) } else { None },
+    );
+
+    let mut picked = None;
+    if stable.is_empty() {
+        status(y, "No releases published yet.", darkgray);
+        y += row_h;
+    } else {
+        picked = release_list(ui, &painter, &stable[..stable_rows], (x, right), &mut y, (cur, busy), s, t);
+    }
+    if include_pre {
+        y += 12.0 * s;
+        header(&mut y, "PRE-RELEASES");
+        if pre.is_empty() {
+            status(y, "No pre-releases published.", darkgray);
+        } else if let Some(r) =
+            release_list(ui, &painter, &pre[..pre_rows], (x, right), &mut y, (cur, busy), s, t)
+        {
+            picked = Some(r);
+        }
+    }
+    if let Some(rel) = picked {
+        upd.job = Some(updater::start(rel));
+        upd.open = true;
+    }
+}
+
+/// How many rows the release list and the pre-release list get:
+/// `fit` rows fit below the releases header with one list, `fit_both`
+/// with the pre-release header too. The pre-release list (when shown)
+/// keeps up to half of the shared rows; the other list takes the rest.
+fn release_rows(fit: usize, fit_both: usize, stable: usize, pre: Option<usize>) -> (usize, usize) {
+    let Some(pre) = pre else {
+        return (stable.min(fit), 0);
+    };
+    let pre_n = pre.min(fit_both.div_ceil(2)).min(fit_both);
+    let stable_n = stable.min(fit_both - pre_n);
+    // Rows the release list left unused go to the pre-release list.
+    (stable_n, pre.min(fit_both - stable_n))
+}
+
+/// One release list: tag, PRE chip, date and the Update / Revert /
+/// Installed action per row. Returns the release whose action was
+/// clicked.
+fn release_list(
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    rels: &[updater::Release],
+    (x, right): (f32, f32),
+    y: &mut f32,
+    (cur, busy): (&str, bool),
+    s: f32,
+    t: f32,
+) -> Option<updater::Release> {
+    let whitesmoke = Color32::from_rgb(0xF5, 0xF5, 0xF5);
+    let darkgray = Color32::from_gray(0xA9);
+    let gray = Color32::from_gray(0x3C);
     let row_h = 38.0 * s;
     let tag_f = FontId::proportional(15.0 * s);
     let meta_f = FontId::proportional(12.0 * s);
     // Right-aligned row buttons need the width up front — same math
     // flat_button uses (text + 30*s padding).
-    let btn_at = |origin: Pos2, label: &str| -> Rect {
-        let tw = painter
+    let btn_w = |label: &str| -> f32 {
+        painter
             .layout_no_wrap(label.to_string(), FontId::proportional(14.0 * s), Color32::WHITE)
             .rect
-            .width();
-        Rect::from_min_size(origin, Vec2::new(tw + 30.0 * s, 30.0 * s))
+            .width()
+            + 30.0 * s
     };
-    for rel in releases.clone() {
-        if y + row_h > panel.max.y - 90.0 * s {
-            break;
-        }
-        let cy = y + row_h / 2.0;
+    let mut picked = None;
+    for rel in rels {
+        let cy = *y + row_h / 2.0;
         let mut tx = x;
         let trect = painter.text(
             Pos2::new(tx, cy - 8.0 * s),
@@ -10189,16 +10308,13 @@ fn ui_tab_updates(
         );
         tx += trect.width() + 10.0 * s;
         if rel.prerelease {
-            // Small "PRE" chip — picks prereleases out of the list.
+            // Small "PRE" chip.
             let pw = painter
                 .layout_no_wrap("PRE".to_string(), FontId::proportional(10.0 * s), Color32::WHITE)
                 .rect
                 .width()
                 + 10.0 * s;
-            let chip = Rect::from_min_size(
-                Pos2::new(tx, cy - 9.0 * s),
-                Vec2::new(pw, 16.0 * s),
-            );
+            let chip = Rect::from_min_size(Pos2::new(tx, cy - 9.0 * s), Vec2::new(pw, 16.0 * s));
             painter.rect_filled(
                 chip,
                 CornerRadius::same((7.0 * s).round() as u8),
@@ -10222,24 +10338,17 @@ fn ui_tab_updates(
         );
 
         // Right-aligned action.
-        let cmp = updater::version_cmp(&rel.tag, cur);
-        let (label, enabled, bg, fg) = match cmp {
-            std::cmp::Ordering::Equal => {
-                ("Installed", false, gray, Color32::WHITE)
-            }
-            std::cmp::Ordering::Greater => {
-                ("Update", !busy, Color32::GOLD, Color32::BLACK)
-            }
+        let (label, enabled, bg, fg) = match updater::version_cmp(&rel.tag, cur) {
+            std::cmp::Ordering::Equal => ("Installed", false, gray, Color32::WHITE),
+            std::cmp::Ordering::Greater => ("Update", !busy, Color32::GOLD, Color32::BLACK),
             std::cmp::Ordering::Less => ("Revert", !busy, gray, Color32::WHITE),
         };
-        let br = btn_at(Pos2::new(0.0, cy - 15.0 * s), label);
-        // Scoped per release tag — several rows can all say "Update",
-        // and flat_button's interact id is keyed on the label.
+        // Scoped per release tag — several rows can all say "Update".
         let clicked = ui
             .push_id(&rel.tag, |ui| {
                 flat_button(
                     ui,
-                    Pos2::new(right - br.width(), br.min.y),
+                    Pos2::new(right - btn_w(label), cy - 15.0 * s),
                     label,
                     s,
                     enabled,
@@ -10251,15 +10360,15 @@ fn ui_tab_updates(
             })
             .inner;
         if clicked {
-            upd.job = Some(updater::start(rel));
-            upd.open = true;
+            picked = Some(rel.clone());
         }
-        y += row_h;
+        *y += row_h;
         painter.line_segment(
-            [Pos2::new(x, y), Pos2::new(right, y)],
+            [Pos2::new(x, *y), Pos2::new(right, *y)],
             Stroke::new(1.0, Color32::from_gray(38).gamma_multiply(t)),
         );
     }
+    picked
 }
 
 /// Libraries tab: Lacrima's "External tools" section — this build
@@ -10451,6 +10560,18 @@ fn ui_tab_libraries(ui: &mut egui::Ui, panel: Rect, t: f32, ytdlp: &mut ytdlp::Y
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The release and pre-release lists share the rows that fit: the
+    /// pre-release list keeps up to half, rows one list leaves unused go
+    /// to the other, and without pre-releases the release list gets all.
+    #[test]
+    fn release_lists_share_the_rows() {
+        assert_eq!(release_rows(8, 6, 20, None), (8, 0), "toggle off");
+        assert_eq!(release_rows(8, 6, 20, Some(20)), (3, 3), "both long: half each");
+        assert_eq!(release_rows(8, 6, 2, Some(20)), (2, 4), "few releases: pre gets the rest");
+        assert_eq!(release_rows(8, 6, 20, Some(1)), (5, 1), "few pre-releases: releases get the rest");
+        assert_eq!(release_rows(8, 0, 3, Some(3)), (0, 0), "no room");
+    }
 
     /// Mini mode launches with the WINDOW at the mini's size — the
     /// ghost-parent subsurface (full-size transparent toplevel, seen as
@@ -10959,6 +11080,16 @@ mod tests {
         // Valid owners pass through unchanged.
         assert_eq!(emu_key_owner(SelOwner::Albums, true, true), SelOwner::Albums);
         assert_eq!(emu_key_owner(SelOwner::Cards, true, true), SelOwner::Cards);
+    }
+
+    /// The title bar's fullscreen button fullscreens the GAME while one
+    /// is on screen (like double-clicking it), the window otherwise.
+    #[test]
+    fn title_fullscreen_button_targets_the_running_game() {
+        assert_eq!(fullscreen_target(View::Emulation, true, false), FsTarget::EmuGame);
+        assert_eq!(fullscreen_target(View::Recomp, false, true), FsTarget::DecompGame);
+        assert_eq!(fullscreen_target(View::Emulation, false, true), FsTarget::Window, "no game shown here");
+        assert_eq!(fullscreen_target(View::Music, true, true), FsTarget::Window);
     }
 
     /// Fullscreen must always pair with `Decorations(false)` — the
