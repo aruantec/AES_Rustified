@@ -335,7 +335,7 @@ checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
 [[package]]
 name = "aruan-m68k"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#26d14c7a09388ff544b63d0d1e8fdaa079812585"
+source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#22772212a4fbc3c12693221f3f3731dd59b9973f"
 dependencies = [
  "aruan-snap",
 ]
@@ -343,7 +343,7 @@ dependencies = [
 [[package]]
 name = "aruan-sh2"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#26d14c7a09388ff544b63d0d1e8fdaa079812585"
+source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#22772212a4fbc3c12693221f3f3731dd59b9973f"
 dependencies = [
  "aruan-snap",
 ]
@@ -351,12 +351,12 @@ dependencies = [
 [[package]]
 name = "aruan-snap"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#26d14c7a09388ff544b63d0d1e8fdaa079812585"
+source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#22772212a4fbc3c12693221f3f3731dd59b9973f"
 
 [[package]]
 name = "aruan-sound"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#26d14c7a09388ff544b63d0d1e8fdaa079812585"
+source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#22772212a4fbc3c12693221f3f3731dd59b9973f"
 dependencies = [
  "aruan-snap",
 ]
@@ -364,7 +364,7 @@ dependencies = [
 [[package]]
 name = "aruan-z80"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#26d14c7a09388ff544b63d0d1e8fdaa079812585"
+source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#22772212a4fbc3c12693221f3f3731dd59b9973f"
 dependencies = [
  "aruan-snap",
 ]
@@ -377,7 +377,7 @@ source = "git+https://github.com/aruantec/AruanBX?branch=main#4cfaddc582f2827caa
 [[package]]
 name = "aruancpsx"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#26d14c7a09388ff544b63d0d1e8fdaa079812585"
+source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#22772212a4fbc3c12693221f3f3731dd59b9973f"
 dependencies = [
  "aruan-m68k",
  "aruan-sh2",
@@ -391,9 +391,10 @@ dependencies = [
 [[package]]
 name = "aruangen"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_GEN?branch=main#8a9b1c4065e519cfaf775a59d50cde55c6bac019"
+source = "git+https://github.com/aruantec/AES_GEN?branch=main#51720df791062bae9eaa4cd66874ffa7f933314a"
 dependencies = [
  "aruan-m68k",
+ "aruan-sh2",
  "aruan-snap",
  "aruan-z80",
  "flate2",

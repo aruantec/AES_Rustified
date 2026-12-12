@@ -8,6 +8,11 @@
 //! A file the core can't run (no Mega Drive image, a 32X or SG-1000
 //! game, a .7z archive) is "not ours": with no pinned GENESIS default
 //! the launch falls back to RetroArch.
+//!
+//! The same session runs the 32X section's games on AruanGEN's 32X
+//! (`Machine::Mars`, `Session::start_32x`): the Mega Drive with the 32X
+//! adapter, booted by the core's own start-up — Sega's boot ROMs are an
+//! optional choice (`resolve_32x_bios`), never required.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -16,7 +21,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use aruangen::md::{self, Inputs, MegaDrive, Region, button};
+use aruangen::mars::{Bios32x, Mars};
+use aruangen::md::{self, Cart, Inputs, MegaDrive, Region, button};
 use aruanpsx::buttons as b;
 
 use crate::emulation::psx::{self, AudioQueue, StateReq};
@@ -43,6 +49,8 @@ pub fn load(game: &Path) -> Result<MegaDrive, String> {
         return Err(format!("AruanGEN can't run .{ext} files"));
     }
     let emu = MegaDrive::load(game).map_err(|e| format!("AruanGEN can't run this game: {e}"))?;
+    // The 32X security code catches carts whose system field still
+    // says Mega Drive (FIFA Soccer 96).
     if emu
         .bus
         .cart
@@ -50,10 +58,178 @@ pub fn load(game: &Path) -> Result<MegaDrive, String> {
         .system
         .to_ascii_uppercase()
         .contains("32X")
+        || crate::emulation::emu_meta::is_32x_image(&emu.bus.cart.rom)
     {
         return Err("AruanGEN can't run 32X games".into());
     }
     Ok(emu)
+}
+
+/// Extensions the 32X core never runs (SG-1000 games, .7z archives).
+const NOT_32X: &[&str] = &["sg", "7z"];
+
+/// Load a 32X game (`.32x` / `.bin`, plain or zipped). Anything without
+/// a 32X header is refused — an unpinned 32X launch of it goes to
+/// RetroArch. `bios` None = the core's built-in start-up.
+pub fn load_32x(game: &Path, bios: Option<Bios32x>) -> Result<Mars, String> {
+    let ext = game
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if NOT_32X.contains(&ext.as_str()) {
+        return Err(format!("AruanGEN can't run .{ext} files"));
+    }
+    let cart = Cart::load(game).map_err(|e| format!("AruanGEN can't run this game: {e}"))?;
+    if !(aruangen::mars::is_32x_image(&cart.rom) || emu_meta::is_32x_image(&cart.rom)) {
+        return Err("AruanGEN: not a 32X game".into());
+    }
+    Ok(Mars::new(cart, None, bios))
+}
+
+/// Sega's three 32X boot ROMs, as AruanGEN looks for them (any case).
+pub const BIOS_32X_FILES: [&str; 3] = ["32X_G_BIOS.BIN", "32X_M_BIOS.BIN", "32X_S_BIOS.BIN"];
+
+/// Where the optional 32X boot ROMs go: `<data>/Emulators/32X/AruanGEN/bios`
+/// (a temp folder under tests — they must never read the user's dumps).
+pub fn bios_32x_dir() -> Option<PathBuf> {
+    if cfg!(test) {
+        return Some(
+            std::env::temp_dir().join(format!("aes-32x-test-bios-{}", std::process::id())),
+        );
+    }
+    Some(
+        crate::settings::data_root()?
+            .join("Emulators")
+            .join("32X")
+            .join("AruanGEN")
+            .join("bios"),
+    )
+}
+
+/// All three boot ROM files are in `dir` (names matched without regard to
+/// case) — what offers the "Real BIOS" choice. Sizes are checked at launch.
+pub fn bios_32x_present(dir: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let names: Vec<String> = rd
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().is_file())
+        .map(|e| e.file_name().to_string_lossy().to_ascii_uppercase())
+        .collect();
+    BIOS_32X_FILES.iter().all(|f| names.iter().any(|n| n == f))
+}
+
+pub const BIOS_32X_BUILTIN_LABEL: &str = "Built-in (no BIOS)";
+pub const BIOS_32X_REAL_LABEL: &str = "Real BIOS (from bios folder)";
+
+/// The 32X selector's entries: `(label, uses the real BIOS)`. The real
+/// one is offered only while all three files are present.
+pub fn bios_32x_choices(present: bool) -> Vec<(&'static str, bool)> {
+    let mut v = vec![(BIOS_32X_BUILTIN_LABEL, false)];
+    if present {
+        v.push((BIOS_32X_REAL_LABEL, true));
+    }
+    v
+}
+
+/// What the selector shows: the real BIOS only when it is chosen AND
+/// there; otherwise the built-in start-up is what a launch will use.
+pub fn bios_32x_label(want_real: bool, present: bool) -> &'static str {
+    if want_real && present {
+        BIOS_32X_REAL_LABEL
+    } else {
+        BIOS_32X_BUILTIN_LABEL
+    }
+}
+
+/// The boot ROMs a 32X launch uses. With the real BIOS chosen but its
+/// files missing or invalid, the built-in start-up runs and the second
+/// value is a short note for the user.
+pub fn resolve_32x_bios(want_real: bool, dir: Option<&Path>) -> (Option<Bios32x>, Option<String>) {
+    if !want_real {
+        return (None, None);
+    }
+    match dir.map(Bios32x::from_dir) {
+        Some(Ok(b)) => (Some(b), None),
+        _ => (
+            None,
+            Some("32X BIOS missing or invalid — using the built-in start-up".into()),
+        ),
+    }
+}
+
+/// The console a session runs: the Mega Drive alone, or with the 32X.
+pub enum Machine {
+    Md(MegaDrive),
+    Mars(Mars),
+}
+
+/// Forward a call to whichever console is running.
+macro_rules! each {
+    ($m:expr, $e:ident => $body:expr) => {
+        match $m {
+            Machine::Md($e) => $body,
+            Machine::Mars($e) => $body,
+        }
+    };
+}
+
+impl Machine {
+    fn is_32x(&self) -> bool {
+        matches!(self, Machine::Mars(_))
+    }
+    pub fn region(&self) -> Region {
+        each!(self, m => m.region())
+    }
+    pub fn set_region(&mut self, r: Region) {
+        each!(self, m => m.set_region(r))
+    }
+    pub fn set_six_button(&mut self, port: usize, six: bool) {
+        each!(self, m => m.set_six_button(port, six))
+    }
+    pub fn set_inputs(&mut self, i: Inputs) {
+        each!(self, m => m.set_inputs(i))
+    }
+    pub fn run_frame(&mut self) {
+        each!(self, m => m.run_frame())
+    }
+    pub fn take_audio(&mut self) -> Vec<i16> {
+        each!(self, m => m.take_audio())
+    }
+    pub fn refresh_rate(&self) -> f64 {
+        each!(self, m => m.refresh_rate())
+    }
+    pub fn frame_count(&self) -> u64 {
+        each!(self, m => m.frame_count())
+    }
+    pub fn nvram(&self) -> Option<Vec<u8>> {
+        each!(self, m => m.nvram())
+    }
+    pub fn set_nvram(&mut self, data: &[u8]) {
+        each!(self, m => m.set_nvram(data))
+    }
+    pub fn take_nvram_dirty(&mut self) -> bool {
+        each!(self, m => m.take_nvram_dirty())
+    }
+    pub fn reset(&mut self) {
+        each!(self, m => m.reset())
+    }
+    pub fn save_state(&self) -> Vec<u8> {
+        each!(self, m => m.save_state())
+    }
+    pub fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
+        each!(self, m => m.load_state(data))
+    }
+    pub fn framebuffer(&self) -> (&[u32], usize, usize) {
+        each!(self, m => m.framebuffer())
+    }
+    pub fn debug_report(&self) -> String {
+        each!(self, m => m.debug_report())
+    }
+    pub fn debug_views(&self) -> Vec<(&'static str, usize, usize, Vec<u32>)> {
+        each!(self, m => m.debug_views())
+    }
 }
 
 /// The console region a choice stands for; Auto keeps the header's.
@@ -101,18 +277,22 @@ pub fn pad_inputs(bits: u16) -> Inputs {
     Inputs { pads: [keys, 0] }
 }
 
-/// Where battery saves live: `<data>/Emulators/GENESIS/AruanGEN/saves`,
-/// a temp folder under tests (they must never touch the user's saves).
-fn save_root() -> Option<PathBuf> {
+/// Where battery saves live: `<data>/Emulators/GENESIS/AruanGEN/saves`
+/// (`32X/AruanGEN/saves` for 32X games), a temp folder under tests (they
+/// must never touch the user's saves).
+fn save_root(mars: bool) -> Option<PathBuf> {
+    let section = if mars { "32X" } else { "GENESIS" };
     if cfg!(test) {
-        return Some(
-            std::env::temp_dir().join(format!("aes-md-test-saves-{}", std::process::id())),
-        );
+        return Some(std::env::temp_dir().join(format!(
+            "aes-{}-test-saves-{}",
+            section.to_ascii_lowercase(),
+            std::process::id()
+        )));
     }
     Some(
         crate::settings::data_root()?
             .join("Emulators")
-            .join("GENESIS")
+            .join(section)
             .join("AruanGEN")
             .join("saves"),
     )
@@ -120,12 +300,12 @@ fn save_root() -> Option<PathBuf> {
 
 /// `<saves>/<stem>-<crc32 of the image file>.srm` — the cartridge's
 /// battery SRAM or serial EEPROM, raw.
-fn save_path(game: &Path) -> Option<PathBuf> {
+fn save_path(game: &Path, mars: bool) -> Option<PathBuf> {
     let data = std::fs::read(game).ok()?;
     let stem = game
         .file_stem()
         .map_or("game".into(), |s| s.to_string_lossy().into_owned());
-    Some(save_root()?.join(format!("{stem}-{:08x}.srm", crc32fast::hash(&data))))
+    Some(save_root(mars)?.join(format!("{stem}-{:08x}.srm", crc32fast::hash(&data))))
 }
 
 /// Save files another emulator left next to the ROM (`<stem>.srm`, else
@@ -137,15 +317,17 @@ fn sibling_save(game: &Path) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// F9 debug dump into `%TEMP%/aes_md_dumps/<game>_<unix time>/`:
+/// F9 debug dump into `%TEMP%/aes_md_dumps/<game>_<unix time>/`
+/// (`aes_32x_dumps` for 32X games):
 /// - `core.state` — the raw machine state (AruanGEN's
-///   `MegaDrive::load_state` replays it; AES `.stateN` files carry the
-///   same blob),
+///   `MegaDrive::load_state` / `Mars::load_state` replays it; AES
+///   `.stateN` files carry the same blob),
 /// - `frame.png` — the picture at its native size,
 /// - the VDP's debug views (planes A / B, window, sprites, tiles,
-///   palette),
-/// - `report.txt` — 68000, Z80, VDP, sound chip and pad registers.
-fn write_dump(emu: &MegaDrive, game: &Path) -> std::io::Result<PathBuf> {
+///   palette; on the 32X both frame buffers and its palette too),
+/// - `report.txt` — 68000, Z80, VDP, sound chip and pad registers (and
+///   the SH-2s / 32X registers).
+fn write_dump(emu: &Machine, game: &Path) -> std::io::Result<PathBuf> {
     let stem = game
         .file_stem()
         .map_or("game".into(), |s| s.to_string_lossy().into_owned());
@@ -153,7 +335,7 @@ fn write_dump(emu: &MegaDrive, game: &Path) -> std::io::Result<PathBuf> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let dir = std::env::temp_dir()
-        .join("aes_md_dumps")
+        .join(if emu.is_32x() { "aes_32x_dumps" } else { "aes_md_dumps" })
         .join(format!("{stem}_{secs}"));
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join("core.state"), emu.save_state())?;
@@ -215,7 +397,23 @@ impl Session {
     /// Load the game and start the emulation worker. The pad type and
     /// the region come from the game's `.meta`.
     pub fn start(game: &Path) -> Result<Self, String> {
-        let mut emu = load(game)?;
+        Self::start_machine(game, Machine::Md(load(game)?), None)
+    }
+
+    /// A 32X game: `real_bios` asks for Sega's boot ROMs from
+    /// `bios_32x_dir()`; missing or invalid ones mean the built-in
+    /// start-up plus a note (shown through `take_state_msg`).
+    pub fn start_32x(game: &Path, real_bios: bool) -> Result<Self, String> {
+        let dir = bios_32x_dir();
+        let (bios, note) = resolve_32x_bios(real_bios, dir.as_deref());
+        if let Some(n) = &note {
+            xenia::session_log(n);
+        }
+        Self::start_machine(game, Machine::Mars(load_32x(game, bios)?), note)
+    }
+
+    fn start_machine(game: &Path, mut emu: Machine, note: Option<String>) -> Result<Self, String> {
+        let mars = emu.is_32x();
         let auto_region = emu.region();
         let choice = emu_meta::md_region(game);
         emu.set_region(region_for(choice, auto_region));
@@ -236,7 +434,7 @@ impl Session {
         let region_now = Arc::new(AtomicU8::new(emu.region() as u8));
         let audio_heard = Arc::new(AtomicU64::new(0));
         let state_req: Arc<Mutex<Option<StateReq>>> = Arc::new(Mutex::new(None));
-        let state_msg: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let state_msg: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(note));
         let dump_req = Arc::new(AtomicBool::new(false));
         let reset_req = Arc::new(AtomicBool::new(false));
         let worker = {
@@ -261,9 +459,9 @@ impl Session {
                 reset_req: reset_req.clone(),
             };
             std::thread::Builder::new()
-                .name("aes-md".into())
+                .name(if mars { "aes-32x" } else { "aes-md" }.into())
                 .spawn(move || run(emu, w))
-                .map_err(|e| format!("Mega Drive worker spawn failed: {e}"))?
+                .map_err(|e| format!("AruanGEN worker spawn failed: {e}"))?
         };
         Ok(Self {
             game: game.to_path_buf(),
@@ -491,8 +689,9 @@ struct Worker {
 
 impl Worker {
     /// Present the picture (256 / 320 wide, 224 / 240 lines, doubled in
-    /// interlace mode 2) at the TV's 4:3.
-    fn publish(&self, emu: &MegaDrive, scratch: &mut Vec<u8>) {
+    /// interlace mode 2; the 32X composites its layer at 320 wide) at the
+    /// TV's 4:3.
+    fn publish(&self, emu: &Machine, scratch: &mut Vec<u8>) {
         let (px, w, h) = emu.framebuffer();
         psx::publish_frame(&self.frames, &self.render, px, w, h, scratch, 4.0 / 3.0);
     }
@@ -502,7 +701,7 @@ impl Worker {
 /// container (`AESSTATE` + PNG screenshot + core blob) and live next
 /// to the game as `<game>.state<N>`. The core's state carries the
 /// picture on screen, so a load shows it at once.
-fn handle_state(emu: &mut MegaDrive, game: &Path, req: StateReq) -> String {
+fn handle_state(emu: &mut Machine, game: &Path, req: StateReq) -> String {
     match req {
         StateReq::Save(n) => {
             let (px, w, h) = emu.framebuffer();
@@ -513,7 +712,8 @@ fn handle_state(emu: &mut MegaDrive, game: &Path, req: StateReq) -> String {
                 Err(e) => format!("Save state failed: {e}"),
             }
         }
-        // `MegaDrive::load_state` rolls itself back when the blob is bad.
+        // `load_state` (both consoles) rolls itself back when the blob is
+        // bad; a state of the other console is refused by its magic.
         StateReq::Load(n) => match std::fs::read(psx::state_path(game, n)) {
             Err(_) => format!("Slot {n} is empty"),
             Ok(bytes) => match emu.load_state(psx::unpack_state(&bytes).1) {
@@ -525,7 +725,7 @@ fn handle_state(emu: &mut MegaDrive, game: &Path, req: StateReq) -> String {
 }
 
 /// Write the battery memory when it differs from what is on disk.
-fn flush_battery(emu: &MegaDrive, path: Option<&PathBuf>, last: &mut Option<Vec<u8>>) {
+fn flush_battery(emu: &Machine, path: Option<&PathBuf>, last: &mut Option<Vec<u8>>) {
     let (Some(p), Some(bytes)) = (path, emu.nvram()) else {
         return;
     };
@@ -543,8 +743,8 @@ fn flush_battery(emu: &MegaDrive, path: Option<&PathBuf>, last: &mut Option<Vec<
 /// The emulation worker — one `run_frame` per paced tick at the
 /// region's refresh rate (59.92 / 49.70 Hz), audio ~100ms ahead of
 /// wallclock like the other cores.
-fn run(mut emu: MegaDrive, w: Worker) {
-    let save_file = save_path(&w.game);
+fn run(mut emu: Machine, w: Worker) {
+    let save_file = save_path(&w.game, emu.is_32x());
     let mut saved: Option<Vec<u8>> = None;
     match save_file.as_ref().and_then(|p| std::fs::read(p).ok()) {
         Some(bytes) => {
@@ -704,6 +904,12 @@ mod tests {
         x[0x100..0x110].copy_from_slice(b"SEGA 32X        ");
         std::fs::write(&q, &x).unwrap();
         assert!(load(&q).is_err());
+        // A Mega Drive system field over the 32X security code.
+        let mut x = img.clone();
+        x[0x100..0x110].copy_from_slice(b"SEGA MEGA DRIVE ");
+        x[0x3C0..0x3D0].copy_from_slice(b"MARS CHECK MODE ");
+        std::fs::write(&q, &x).unwrap();
+        assert!(load(&q).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -715,8 +921,15 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let g = dir.join("Game.md");
         std::fs::write(&g, b"abc").unwrap();
-        let p = save_path(&g).unwrap();
+        let p = save_path(&g, false).unwrap();
         assert!(p.starts_with(std::env::temp_dir()), "{}", p.display());
+        // 32X saves get their own temp root, also outside the data folder.
+        let q = save_path(&g, true).unwrap();
+        assert!(q.starts_with(std::env::temp_dir()), "{}", q.display());
+        assert_ne!(p.parent(), q.parent(), "32X saves are kept apart");
+        if let Some(root) = crate::settings::data_root() {
+            assert!(!q.starts_with(root));
+        }
         assert_eq!(
             p.file_name().unwrap().to_string_lossy(),
             format!("Game-{:08x}.srm", crc32fast::hash(b"abc"))
@@ -806,6 +1019,179 @@ mod tests {
         assert!(!emu_meta::md_six_button(&copy));
         drop(s);
         emu_meta::save_md_six_button(&copy, true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A synthetic 32X image: header-less except the 32X user header at
+    /// $3C0 (or a "SEGA 32X" system field) — enough for the loader's
+    /// verdict, never booted.
+    fn fake_32x(system_field: bool) -> Vec<u8> {
+        let mut x = vec![0u8; 0x4000];
+        if system_field {
+            x[0x100..0x110].copy_from_slice(b"SEGA 32X        ");
+        } else {
+            x[0x100..0x110].copy_from_slice(b"SEGA MEGA DRIVE ");
+            x[0x3C0..0x3D0].copy_from_slice(b"MARS CHECK MODE ");
+        }
+        x
+    }
+
+    /// The 32X loader takes 32X images (either header shape, any name
+    /// but SG / 7z) and refuses plain Mega Drive images — that refusal is
+    /// what sends an unpinned 32X launch of one to RetroArch.
+    #[test]
+    fn load_32x_takes_32x_images_only() {
+        let dir = std::env::temp_dir().join(format!("aes_32x_load_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        for (name, sys) in [("a.32x", true), ("b.bin", false), ("c.32x", false)] {
+            let q = dir.join(name);
+            std::fs::write(&q, fake_32x(sys)).unwrap();
+            assert!(load_32x(&q, None).is_ok(), "{name}");
+            // The Mega Drive loader keeps refusing them (GENESIS section).
+            assert!(load(&q).is_err(), "{name}");
+        }
+        let q = dir.join("md.bin");
+        std::fs::write(&q, vec![0u8; 0x4000]).unwrap();
+        assert!(load_32x(&q, None).is_err(), "a Mega Drive image");
+        for name in ["game.sg", "game.7z"] {
+            let q = dir.join(name);
+            std::fs::write(&q, fake_32x(true)).unwrap();
+            assert!(load_32x(&q, None).is_err(), "{name}");
+        }
+        let q = dir.join("junk.32x");
+        std::fs::write(&q, b"junk").unwrap();
+        assert!(load_32x(&q, None).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Three files of the boot ROMs' sizes (synthetic — never the user's
+    /// dumps), named in mixed case.
+    fn fake_bios(dir: &Path, sizes: [usize; 3]) {
+        std::fs::create_dir_all(dir).unwrap();
+        for (name, n) in ["32x_g_bios.bin", "32X_M_BIOS.bin", "32X_S_BIOS.BIN"].iter().zip(sizes) {
+            std::fs::write(dir.join(name), vec![0u8; n]).unwrap();
+        }
+    }
+
+    /// The real-BIOS choice appears only with all three files present
+    /// (any case); chosen and valid, the launch uses it; chosen but
+    /// missing or of the wrong size, the built-in start-up runs with a
+    /// note; not chosen, the files are never read.
+    #[test]
+    fn bios_32x_selector_offers_and_falls_back() {
+        let root = std::env::temp_dir().join(format!("aes_32x_bios_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // The default folder is a temp one under tests.
+        let d = bios_32x_dir().unwrap();
+        assert!(d.starts_with(std::env::temp_dir()), "{}", d.display());
+        if let Some(data) = crate::settings::data_root() {
+            assert!(!d.starts_with(data));
+        }
+        // Nothing there: built-in only.
+        let none = root.join("none");
+        assert!(!bios_32x_present(&none));
+        assert_eq!(bios_32x_choices(false), vec![(BIOS_32X_BUILTIN_LABEL, false)]);
+        assert_eq!(bios_32x_label(true, false), BIOS_32X_BUILTIN_LABEL);
+        let (b, note) = resolve_32x_bios(true, Some(&none));
+        assert!(b.is_none() && note.is_some(), "missing files: built-in + note");
+        let (b, note) = resolve_32x_bios(false, Some(&none));
+        assert!(b.is_none() && note.is_none(), "built-in chosen: no note");
+        // Two of three files: still not offered.
+        let partial = root.join("partial");
+        fake_bios(&partial, [256, 2048, 1024]);
+        std::fs::remove_file(partial.join("32X_S_BIOS.BIN")).unwrap();
+        assert!(!bios_32x_present(&partial));
+        // All three, any case: offered and used.
+        let good = root.join("good");
+        fake_bios(&good, [256, 2048, 1024]);
+        assert!(bios_32x_present(&good));
+        assert_eq!(
+            bios_32x_choices(true),
+            vec![(BIOS_32X_BUILTIN_LABEL, false), (BIOS_32X_REAL_LABEL, true)]
+        );
+        assert_eq!(bios_32x_label(true, true), BIOS_32X_REAL_LABEL);
+        assert_eq!(bios_32x_label(false, true), BIOS_32X_BUILTIN_LABEL);
+        let (b, note) = resolve_32x_bios(true, Some(&good));
+        assert!(b.is_some() && note.is_none());
+        let (b, _) = resolve_32x_bios(false, Some(&good));
+        assert!(b.is_none(), "built-in stays the default");
+        // Present but invalid (wrong size): built-in + note.
+        let bad = root.join("bad");
+        fake_bios(&bad, [256, 2048, 1000]);
+        assert!(bios_32x_present(&bad));
+        let (b, note) = resolve_32x_bios(true, Some(&bad));
+        assert!(b.is_none() && note.is_some());
+        // A launch with the real BIOS chosen but absent still runs, with
+        // the note waiting for the UI.
+        let g = root.join("game.32x");
+        std::fs::write(&g, fake_32x(true)).unwrap();
+        let s = Session::start_32x(&g, true).unwrap();
+        let note = s.take_state_msg().expect("fallback note");
+        assert!(note.contains("built-in"), "{note}");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// End to end on a real 32X game (`AES_32X_GAME`, default Doom from
+    /// the local library, copied to a temp folder; skipped when absent)
+    /// with the built-in start-up: the 32X picture is published at 4:3,
+    /// PWM / Mega Drive sound plays, and a slot save round-trips.
+    #[test]
+    #[ignore]
+    fn session_runs_a_real_32x_game_without_bios() {
+        let game = std::env::var("AES_32X_GAME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("F:/Gaming/Games/Consoles/Sega/32X/Doom.zip"));
+        if !game.exists() {
+            eprintln!("skipped: {} not found", game.display());
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("aes_32x_run_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let copy = dir.join(game.file_name().unwrap());
+        std::fs::copy(&game, &copy).unwrap();
+        let s = Session::start_32x(&copy, false).unwrap();
+        assert!(s.take_state_msg().is_none(), "built-in boot: no note");
+        let t = Instant::now();
+        while s.audio_heard() == 0 && t.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(s.audio_heard() > 0, "the game plays sound");
+        s.set_turbo(true);
+        let t = Instant::now();
+        while s.frames().lock().unwrap().seq < 900 && t.elapsed() < Duration::from_secs(90) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        {
+            let f = s.frames().lock().unwrap();
+            assert!(f.seq >= 900, "frames are published");
+            assert!(f.w == 320 && matches!(f.h, 224 | 240), "{}x{}", f.w, f.h);
+            assert!((f.aspect - 4.0 / 3.0).abs() < 1e-6);
+        }
+        s.set_paused(true);
+        std::thread::sleep(Duration::from_millis(100));
+        s.request_state(StateReq::Save(9));
+        let wait_msg = |s: &Session| {
+            let t = Instant::now();
+            loop {
+                if let Some(m) = s.take_state_msg() {
+                    break m;
+                }
+                assert!(t.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let msg = wait_msg(&s);
+        assert!(msg.contains("saved"), "{msg}");
+        let bytes = std::fs::read(psx::state_path(&copy, 9)).unwrap();
+        let mut probe = load_32x(&copy, None).unwrap();
+        probe.load_state(psx::unpack_state(&bytes).1).unwrap();
+        let (px, _, _) = probe.framebuffer();
+        assert!(px.iter().any(|&p| p != px[0]), "the state holds a real picture");
+        s.request_state(StateReq::Load(9));
+        let msg = wait_msg(&s);
+        assert!(msg.contains("loaded"), "{msg}");
+        drop(s);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

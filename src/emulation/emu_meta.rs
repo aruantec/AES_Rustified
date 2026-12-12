@@ -104,6 +104,7 @@ fn db_json(name: &str) -> String {
         "nes.json" => include_bytes!(concat!(env!("OUT_DIR"), "/db/nes.json.gz")),
         "snes.json" => include_bytes!(concat!(env!("OUT_DIR"), "/db/snes.json.gz")),
         "gba.json" => include_bytes!(concat!(env!("OUT_DIR"), "/db/gba.json.gz")),
+        "32x.json" => include_bytes!(concat!(env!("OUT_DIR"), "/db/32x.json.gz")),
         "psp.json" => include_bytes!(concat!(env!("OUT_DIR"), "/db/psp.json.gz")),
         "psp_redump.json" => {
             include_bytes!(concat!(env!("OUT_DIR"), "/db/psp_redump.json.gz"))
@@ -1099,6 +1100,7 @@ struct HashTitleDb {
 fn hash_title_db(file: &'static str) -> &'static HashTitleDb {
     static NES: OnceLock<HashTitleDb> = OnceLock::new();
     static GENESIS: OnceLock<HashTitleDb> = OnceLock::new();
+    static SEGA32X: OnceLock<HashTitleDb> = OnceLock::new();
     static SNES: OnceLock<HashTitleDb> = OnceLock::new();
     static GBA: OnceLock<HashTitleDb> = OnceLock::new();
     static PSP: OnceLock<HashTitleDb> = OnceLock::new();
@@ -1111,6 +1113,7 @@ fn hash_title_db(file: &'static str) -> &'static HashTitleDb {
         "nes.json" => &NES,
         "snes.json" => &SNES,
         "gba.json" => &GBA,
+        "32x.json" => &SEGA32X,
         "psp.json" => &PSP,
         "psp_redump.json" => &PSP_REDUMP,
         _ => &GENESIS,
@@ -1490,6 +1493,46 @@ fn genesis_title(path: &Path) -> Option<String> {
         return genesis_header_title(&norm);
     }
     hash_db_resolve("genesis.json", &bytes)
+}
+
+// ------------------------------------------------------------------
+// Sega 32X: the cart is a Mega Drive cart with the same header, so the
+// Genesis normalization + header title apply; hashes go to 32x.json
+// (generated from the libretro No-Intro "Sega - 32X" dat).
+// ------------------------------------------------------------------
+
+const SEGA32X_CART_EXTS: &[&str] = &["32x", "bin"];
+
+/// A 32X image: the header's system field names the add-on ("SEGA
+/// 32X"), or the 32X security code ("MARS CHECK MODE") sits at 0x3C0 —
+/// a few carts (FIFA Soccer 96) keep "SEGA MEGA DRIVE" in the field.
+pub(crate) fn is_32x_image(rom: &[u8]) -> bool {
+    let system = rom.get(0x100..0x110).unwrap_or_default();
+    let mars = rom.get(0x3C0..0x3C4) == Some(b"MARS".as_slice());
+    mars || system.windows(3).any(|w| w.eq_ignore_ascii_case(b"32X"))
+}
+
+/// `is_32x_image` on a file's first KiB (the folder scan's .bin test).
+pub(crate) fn is_32x_file(path: &Path) -> bool {
+    use std::io::Read as _;
+    let mut head = Vec::with_capacity(0x400);
+    std::fs::File::open(path)
+        .and_then(|f| f.take(0x400).read_to_end(&mut head))
+        .is_ok()
+        && is_32x_image(&head)
+}
+
+/// 32X title — the Genesis pipeline against 32x.json: normalized dump
+/// hash → header name field → raw-file hash.
+fn sega32x_title(path: &Path) -> Option<String> {
+    let (bytes, inner_name) = cart_rom_bytes(path, SEGA32X_CART_EXTS)?;
+    if let Some(norm) = genesis_lookup_rom(&bytes, inner_name.as_deref()) {
+        if let Some(t) = hash_db_resolve("32x.json", &norm) {
+            return Some(t);
+        }
+        return genesis_header_title(&norm);
+    }
+    hash_db_resolve("32x.json", &bytes)
 }
 
 // ------------------------------------------------------------------
@@ -3475,6 +3518,7 @@ fn libretro_folder(section_key: &str) -> Option<&'static str> {
         "PSP" => "Sony - PlayStation Portable",
         "DC" => "Sega - Dreamcast",
         "GENESIS" => "Sega - Mega Drive - Genesis",
+        "32X" => "Sega - 32X",
         "SATURN" => "Sega - Saturn",
         "XBOX" => "Microsoft - Xbox",
         "X360" => "Microsoft - Xbox 360",
@@ -4480,7 +4524,10 @@ impl CoverClass {
 /// boxes are landscape while Japanese ones are portrait; GBA boxes
 /// are square outside Japan; Saturn long boxes differ NA/PAL; jewel
 /// cases (PSX/DC, JP Saturn) are square; keep cases ~0.71, PSP 0.58,
-/// Switch 0.62. An unknown region accepts every shape the section has.
+/// Switch 0.62. 32X boxes are 0.72 in every region (79 Sega_-_32X
+/// scans: USA 0.70-0.76, Europe 0.70-0.76, Japan 0.71-0.73) — the same
+/// keep-case shape Genesis gets from the default. An unknown region
+/// accepts every shape the section has.
 pub(crate) fn cover_aspects(section_key: &str, region: Option<Region>) -> &'static [f32] {
     use Region::*;
     match (section_key, region) {
@@ -4501,6 +4548,7 @@ pub(crate) fn cover_aspects(section_key: &str, region: Option<Region>) -> &'stat
         ("SATURN", _) => &[0.62, 1.0],
         ("DC" | "PSX", _) => &[1.0],
         ("PSP", _) => &[0.58],
+        ("32X", _) => &[0.72],
         ("SWITCH", _) => &[0.62],
         ("PS3" | "PS4", _) => &[0.8],
         _ => &[0.71],
@@ -4774,6 +4822,15 @@ fn trim_borders(img: &image::RgbaImage) -> (Option<image::RgbaImage>, Sides) {
 /// sidecar → database/binary → stem; the cover from the sidecar →
 /// libretro index → Bing image search. Results stream back as they
 /// land so cards populate progressively.
+/// The platform word web cover searches use. The CPS arcade section is
+/// titled "CPS1-3"; its flyers and cabinet art are found as "Arcade".
+fn search_platform(section_key: &str, title: String) -> String {
+    match section_key {
+        "FBN" => "Arcade".to_string(),
+        _ => title,
+    }
+}
+
 pub fn spawn_resolver(
     section_key: String,
     platform_name: String,
@@ -4784,6 +4841,7 @@ pub fn spawn_resolver(
     if items.is_empty() {
         return rx;
     }
+    let platform_name = search_platform(&section_key, platform_name);
     let items = std::sync::Arc::new(items);
     let cursor = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let workers = 6usize.min(items.len());
@@ -4886,6 +4944,8 @@ fn resolve_one(
                 // No-Intro hash DB over the normalized dump → SEGA
                 // header name field.
                 "GENESIS" => genesis_title(path),
+                // Same header, its own No-Intro DB (32x.json).
+                "32X" => sega32x_title(path),
                 // No-Intro hash DB → LoROM/HiROM header title.
                 "SNES" => snes_title(path),
                 // No-Intro hash DB → 12-byte header title at 0xA0.
@@ -5634,6 +5694,13 @@ fn unescape_json(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// The CPS1-3 section (key FBN) searches covers as "Arcade"; other
+    /// sections keep their title.
+    #[test]
+    fn cps_section_searches_covers_as_arcade() {
+        assert_eq!(super::search_platform("FBN", "CPS1-3".into()), "Arcade");
+        assert_eq!(super::search_platform("GENESIS", "Sega Genesis".into()), "Sega Genesis");
+    }
     use super::*;
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
@@ -5894,6 +5961,54 @@ mod tests {
 
         // Garbage never normalizes.
         assert!(genesis_lookup_rom(&vec![0x55; 8192], Some("x.bin")).is_none());
+    }
+
+    /// 32X titles: a dump in the No-Intro dat resolves by hash (inside a
+    /// zip too); an unknown one falls back to its header name; the 32X
+    /// header test accepts the system field or the MARS security code.
+    #[test]
+    fn sega32x_titles_from_hash_then_header() {
+        let db = hash_title_db("32x.json");
+        assert!(db.md5.len() >= 70, "32x.json should be ~74 rows");
+        assert_eq!(
+            db.crc.get("D0B0B842").map(String::as_str),
+            Some("Knuckles' Chaotix (Japan, USA) (En)")
+        );
+        let dir = std::env::temp_dir().join(format!("aes_32x_title_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut rom = vec![0u8; 0x8000];
+        rom[0x100..0x110].copy_from_slice(b"SEGA 32X        ");
+        rom[0x120..0x130].copy_from_slice(b"DOMESTIC NAME   ");
+        rom[0x150..0x167].copy_from_slice(b"STELLAR ASSAULT TEST   ");
+        rom[0x3C0..0x3D0].copy_from_slice(b"MARS CHECK MODE ");
+        assert!(is_32x_image(&rom));
+        let p = dir.join("unknown.32x");
+        std::fs::write(&p, &rom).unwrap();
+        assert!(is_32x_file(&p));
+        assert_eq!(sega32x_title(&p).as_deref(), Some("STELLAR ASSAULT TEST"));
+        // The same bytes zipped: the cart member is found and read.
+        let z = dir.join("unknown.zip");
+        {
+            let mut w = zip::ZipWriter::new(std::fs::File::create(&z).unwrap());
+            w.start_file("Game (USA).32x", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            std::io::Write::write_all(&mut w, &rom).unwrap();
+            w.finish().unwrap();
+        }
+        assert_eq!(sega32x_title(&z).as_deref(), Some("STELLAR ASSAULT TEST"));
+        // A Mega Drive header is not a 32X one; the MARS code alone is.
+        let mut md = rom.clone();
+        md[0x100..0x110].copy_from_slice(b"SEGA MEGA DRIVE ");
+        md[0x3C0..0x3D0].fill(0);
+        assert!(!is_32x_image(&md));
+        md[0x3C0..0x3C4].copy_from_slice(b"MARS");
+        assert!(is_32x_image(&md));
+        assert!(!is_32x_image(&rom[..0x80]));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Covers: the libretro thumbnail repo and the box shape.
+        assert_eq!(libretro_folder("32X"), Some("Sega - 32X"));
+        assert_eq!(cover_aspects("32X", Some(Region::Usa)), &[0.72]);
     }
 
     /// Header title fields: international name at 0x150 wins over

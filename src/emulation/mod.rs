@@ -97,6 +97,9 @@ const THREE_DS_SECTION: &str = "3DS";
 const N64_SECTION: &str = "N64";
 const NES_SECTION: &str = "NES";
 const GENESIS_SECTION: &str = "GENESIS";
+/// Sega 32X — RetroArch only for now (`Emulators/32X/Libretro`). A
+/// built-in core joins the card through `embedded_handler`.
+const SEGA32X_SECTION: &str = "32X";
 const SNES_SECTION: &str = "SNES";
 const GBA_SECTION: &str = "GBA";
 const PSP_SECTION: &str = "PSP";
@@ -128,6 +131,7 @@ fn selected_core<'a>(
         libretro::Section::N64 => &mut cfg.selected_n64_core,
         libretro::Section::Nes => &mut cfg.selected_nes_core,
         libretro::Section::Genesis => &mut cfg.selected_genesis_core,
+        libretro::Section::Sega32x => &mut cfg.selected_32x_core,
         libretro::Section::Snes => &mut cfg.selected_snes_core,
         libretro::Section::Gba => &mut cfg.selected_gba_core,
         libretro::Section::Psp => &mut cfg.selected_psp_core,
@@ -144,6 +148,7 @@ fn selected_core_id<'a>(cfg: &'a settings::Emulation, section: libretro::Section
         libretro::Section::N64 => cfg.selected_n64_core.as_str(),
         libretro::Section::Nes => cfg.selected_nes_core.as_str(),
         libretro::Section::Genesis => cfg.selected_genesis_core.as_str(),
+        libretro::Section::Sega32x => cfg.selected_32x_core.as_str(),
         libretro::Section::Snes => cfg.selected_snes_core.as_str(),
         libretro::Section::Gba => cfg.selected_gba_core.as_str(),
         libretro::Section::Psp => cfg.selected_psp_core.as_str(),
@@ -274,6 +279,7 @@ fn handler_spec(section_key: &str) -> Option<HandlerSpec> {
         N64_SECTION => retroarch_spec(N64_SECTION),
         NES_SECTION => retroarch_spec(NES_SECTION),
         GENESIS_SECTION => retroarch_spec(GENESIS_SECTION),
+        SEGA32X_SECTION => retroarch_spec(SEGA32X_SECTION),
         SNES_SECTION => retroarch_spec(SNES_SECTION),
         GBA_SECTION => retroarch_spec(GBA_SECTION),
         PSP_SECTION => retroarch_spec(PSP_SECTION),
@@ -385,7 +391,7 @@ fn embedded_handler(key: &str) -> Option<(&'static str, &'static str)> {
         PSX_SECTION => Some((ARUANPSX_HANDLER, "AruanPSX")),
         FBN_SECTION => Some((ARUANCPSX_HANDLER, "AruanCPSX")),
         NES_SECTION | SNES_SECTION | N64_SECTION | GBA_SECTION | THREE_DS_SECTION => Some((ARUANNEX_HANDLER, "AruanNEX")),
-        GENESIS_SECTION => Some((ARUANGEN_HANDLER, "AruanGEN")),
+        GENESIS_SECTION | SEGA32X_SECTION => Some((ARUANGEN_HANDLER, "AruanGEN")),
         _ => None,
     }
 }
@@ -732,6 +738,9 @@ fn section_patterns(key: &str) -> &'static [&'static str] {
         ],
         "GBA" => &["gba"],
         "GENESIS" => &["gen", "md", "smd", "32x", "sg", "bin", "zip", "7z"],
+        // Plain .bin belongs to Genesis; the folder scan still claims a
+        // .bin whose header is a 32X one (`scan_claims_by_header`).
+        "32X" => &["32x", "zip", "7z"],
         "3DS" => &["3ds", "3dsx", "cci", "cxi", "cia"],
         "WII" => &["iso", "wbfs", "wad"],
         "WIIU" => &["wud", "wux", "wua", "rpx"],
@@ -889,10 +898,11 @@ const CONSOLES: &[(&str, &str, &str)] = &[
     ("3DS", "Nintendo 3DS", "3DS"),
     ("ARCADE", "Arcade", "Arcade"),
     ("DC", "Dreamcast", "Dreamcast"),
-    ("FBN", "Final Burn Neo", "FBN"),
+    ("FBN", "CPS1-3", "CPS"),
     ("GBA", "Game Boy Advance", "GBA"),
     ("GCN", "Nintendo GameCube", "GC"),
     ("GENESIS", "Sega Genesis", "Genesis"),
+    ("32X", "Sega 32X", "32X"),
     ("N64", "Nintendo 64", "N64"),
     ("NES", "Nintendo Entertainment System", "NES"),
     ("PS2", "PlayStation 2", "PS2"),
@@ -920,10 +930,11 @@ const ART: &[(&str, &[u8])] = &[
         "Dreamcast",
         include_bytes!("../../assets/consoles/Dreamcast.png"),
     ),
-    ("FBN", include_bytes!("../../assets/consoles/FBN.png")),
+    ("CPS", include_bytes!("../../assets/consoles/CPS.png")),
     ("GBA", include_bytes!("../../assets/consoles/GBA.png")),
     ("GC", include_bytes!("../../assets/consoles/GC.png")),
     ("Genesis", include_bytes!("../../assets/consoles/Genesis.png")),
+    ("32X", include_bytes!("../../assets/consoles/32X.png")),
     ("N64", include_bytes!("../../assets/consoles/N64.png")),
     ("NES", include_bytes!("../../assets/consoles/NES.png")),
     ("PS2", include_bytes!("../../assets/consoles/PS2.png")),
@@ -1012,8 +1023,23 @@ fn band_spill_from(n_left: usize, n_right: usize, right_cap: usize, left_cap: us
     n_right - (n_right - right_target).min(left_cap)
 }
 
+/// Where the console art is extracted: the data root, or a per-process
+/// temp folder under tests (any test building an `EmuView` extracts the
+/// art, and tests must never write into the user's data).
+fn art_root() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        let d = std::env::temp_dir().join(format!("aes_test_art_{}", std::process::id()));
+        Some(d)
+    }
+    #[cfg(not(test))]
+    {
+        settings::data_root()
+    }
+}
+
 fn extract_art() -> Option<PathBuf> {
-    let dir = settings::data_root()?.join("Assets").join("Consoles");
+    let dir = art_root()?.join("Assets").join("Consoles");
     std::fs::create_dir_all(&dir).ok()?;
     for (name, bytes) in ART {
         let path = dir.join(format!("{name}.png"));
@@ -1175,6 +1201,9 @@ pub struct EmuView {
     /// The PSX BIOS selector's choices (label, value), rescanned every
     /// ~1.5 s — folder scans per frame would stall the settings card.
     bios_hint: Option<(std::time::Instant, Vec<(String, String)>)>,
+    /// Whether the 32X boot ROMs are in their folder (the AruanGEN 32X
+    /// row's "Real BIOS" choice), re-checked every ~1.5 s.
+    mars_bios_hint: Option<(std::time::Instant, bool)>,
     /// The ROM metadata editor overlay (EmulationMetadataOverlay).
     pub editor: rom_editor::RomEditor,
     /// Xenia per-game Patches overlay (XeniaPatchesOverlay).
@@ -1413,6 +1442,7 @@ impl EmuView {
             installed_hint: HashMap::new(),
             cores_hint: HashMap::new(),
             bios_hint: None,
+            mars_bios_hint: None,
             editor: rom_editor::RomEditor::new(),
             patches: xenia_overlay::PatchesOverlay::new(),
             cfg_ov: xenia_overlay::ConfigOverlay::new(),
@@ -1497,19 +1527,10 @@ impl EmuView {
                 .map(|g| g.iter().map(PathBuf::from).collect())
                 .unwrap_or_default();
         }
-        // Lacrima's "AlbumOrder": saved drag order first, catalog
-        // order appended for sections the save doesn't know.
-        let rank: HashMap<&str, usize> = cfg
-            .section_order
-            .iter()
-            .enumerate()
-            .map(|(i, k)| (k.as_str(), i))
-            .collect();
-        self.sections.sort_by_key(|s| {
-            rank.get(section_key(s).as_str())
-                .copied()
-                .unwrap_or(usize::MAX)
-        });
+        // Lacrima's "AlbumOrder": saved drag order first; sections the
+        // save doesn't know slot in after their catalog predecessor.
+        self.sections
+            .sort_by_key(|s| section_sort_key(&section_key(s), &cfg.section_order));
         self.refresh_section_covers(cfg);
     }
 
@@ -1953,6 +1974,9 @@ impl EmuView {
         if matches!(handler.as_deref(), Some(ARUANCPSX_HANDLER | ARUANNEX_HANDLER | ARUANGEN_HANDLER)) {
             let nes = handler.as_deref() == Some(ARUANNEX_HANDLER);
             let md = handler.as_deref() == Some(ARUANGEN_HANDLER);
+            // AruanGEN: the 32X section runs the Mega Drive + 32X.
+            let mars = md && self.loaded_key.as_deref() == Some(SEGA32X_SECTION);
+            let mars_bios = cfg.sega32x_real_bios;
             // One handler, two consoles: the section picks the core.
             let snes = nes && self.loaded_key.as_deref() == Some(SNES_SECTION);
             let n64 = nes && self.loaded_key.as_deref() == Some(N64_SECTION);
@@ -1969,7 +1993,9 @@ impl EmuView {
             let (tx, rx) = mpsc::channel();
             let g = game.to_path_buf();
             std::thread::spawn(move || {
-                let s = if md {
+                let s = if mars {
+                    genesis::Session::start_32x(&g, mars_bios).map(Session::Md)
+                } else if md {
                     genesis::Session::start(&g).map(Session::Md)
                 } else if n64 {
                     n64::Session::start(&g).map(Session::N64)
@@ -6554,6 +6580,7 @@ fn scan_rom_folder(root: &Path, key: &str) -> Vec<PathBuf> {
                 .extension()
                 .and_then(|x| x.to_str())
                 .is_some_and(|x| accept(&x.to_lowercase()))
+                || scan_claims_by_header(key, &p)
             {
                 out.push(p);
             }
@@ -6582,6 +6609,37 @@ fn scan_rom_folder(root: &Path, key: &str) -> Vec<PathBuf> {
     }
     out.sort();
     out
+}
+
+/// Strip position of a section: its index in the saved drag order, or —
+/// for a section the save doesn't know (one added by a newer build) —
+/// right after the nearest catalog predecessor the save does know, so a
+/// new console lands beside its relatives (32X next to Genesis) instead
+/// of trailing the strip. With no saved order this is the catalog order.
+fn section_sort_key(key: &str, saved: &[String]) -> (usize, usize) {
+    let saved_at = |k: &str| saved.iter().position(|s| s == k);
+    if let Some(i) = saved_at(key) {
+        return (i + 1, 0);
+    }
+    let ci = CONSOLES
+        .iter()
+        .position(|c| c.0 == key)
+        .unwrap_or(CONSOLES.len());
+    let anchor = CONSOLES[..ci]
+        .iter()
+        .rev()
+        .find_map(|c| saved_at(c.0))
+        .map_or(0, |i| i + 1);
+    (anchor, ci + 1)
+}
+
+/// A file the folder scan takes for `key` although its extension is not
+/// in the section's patterns: a 32X image saved as `.bin` (the Genesis
+/// extension) is recognized by its header.
+fn scan_claims_by_header(key: &str, p: &Path) -> bool {
+    key == SEGA32X_SECTION
+        && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("bin"))
+        && emu_meta::is_32x_file(p)
 }
 
 /// The Settings-overlay Emulation tab (Lacrima's SettingsOverlay
@@ -6915,7 +6973,63 @@ pub fn settings_tab(
                     // AruanNEX run games as-is, so their rows explain the
                     // RetroArch fallback instead of a path box.
                     let firmware = ehandler == ARUANPSX_HANDLER;
-                    if firmware {
+                    // AruanGEN's 32X runs without a BIOS; Sega's boot
+                    // ROMs are an optional choice on its row.
+                    let mars_bios = ehandler == ARUANGEN_HANDLER && key == SEGA32X_SECTION;
+                    if mars_bios {
+                        if emu.mars_bios_hint.as_ref().map_or(true, |(at, _)| at.elapsed() > std::time::Duration::from_millis(1500)) {
+                            let present = genesis::bios_32x_dir().is_some_and(|d| genesis::bios_32x_present(&d));
+                            emu.mars_bios_hint = Some((std::time::Instant::now(), present));
+                        }
+                        let present = emu.mars_bios_hint.as_ref().is_some_and(|(_, p)| *p);
+                        let label = genesis::bios_32x_label(cfg.sega32x_real_bios, present);
+                        let mut bui = cui.new_child(UiBuilder::new().max_rect(ebox).layout(Layout::left_to_right(Align::Center)));
+                        bui.set_opacity(t);
+                        let response = bui
+                            .interact(ebox, bui.scope_id().with("32x-bios-select"), Sense::click())
+                            .on_hover_text(
+                                "Runs 32X games in-process, no BIOS needed. Put 32X_G_BIOS.BIN, 32X_M_BIOS.BIN and 32X_S_BIOS.BIN in the bios folder to offer Sega's boot ROMs. As the unpinned default, games it can't run launch through RetroArch.",
+                            );
+                        let popup_id = egui::Popup::default_response_id(&response);
+                        let open = egui::Popup::is_id_open(bui.ctx(), popup_id);
+                        egui::Popup::menu(&response).width(ebox.width()).show(|ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                            for (l, real) in genesis::bios_32x_choices(present) {
+                                if ui
+                                    .selectable_label(l == label, RichText::new(l).font(font14.clone()))
+                                    .clicked()
+                                {
+                                    cfg.sega32x_real_bios = real;
+                                    emu.settings_dirty = true;
+                                }
+                            }
+                        });
+                        let fill = if response.hovered() || open { Color32::from_rgb(0x34, 0x34, 0x34) } else { Color32::from_rgb(0x2B, 0x2B, 0x2B) };
+                        painter.rect_filled(ebox, CornerRadius::same(4), fill.gamma_multiply(0.55 * t));
+                        painter.rect_stroke(
+                            ebox,
+                            CornerRadius::same(4),
+                            Stroke::new(1.0, Color32::from_gray(if response.hovered() { 125 } else { 85 }).gamma_multiply(t)),
+                            egui::StrokeKind::Inside,
+                        );
+                        let text_rect = ebox.shrink2(Vec2::new(10.0 * s, 0.0));
+                        painter.with_clip_rect(text_rect).text(
+                            Pos2::new(text_rect.min.x, ebox.center().y),
+                            Align2::LEFT_CENTER,
+                            format!("BIOS: {label}"),
+                            font14.clone(),
+                            Color32::from_gray(225).gamma_multiply(t),
+                        );
+                        painter.text(
+                            Pos2::new(ebox.max.x - 10.0 * s, ebox.center().y),
+                            Align2::RIGHT_CENTER,
+                            "▾",
+                            font14.clone(),
+                            Color32::from_gray(170).gamma_multiply(t),
+                        );
+                    } else if firmware {
                         // BIOS selector: the built-in AES-PSX (default) and
                         // every dump found in the BIOS folders.
                         if emu.bios_hint.as_ref().map_or(true, |(at, _)| at.elapsed() > std::time::Duration::from_millis(1500)) {
@@ -7062,7 +7176,7 @@ pub fn settings_tab(
                         }
                         bx -= 12.0 * s;
                     }
-                    if ehandler == ARUANPSX_HANDLER {
+                    if ehandler == ARUANPSX_HANDLER || mars_bios {
                         let w = measure(&painter, "Folder");
                         bx -= w;
                         let (fol, _) = crate::flat_button(
@@ -7076,7 +7190,8 @@ pub fn settings_tab(
                             t,
                         );
                         if fol {
-                            if let Some(dir) = psx::bios_dir() {
+                            let dir = if mars_bios { genesis::bios_32x_dir() } else { psx::bios_dir() };
+                            if let Some(dir) = dir {
                                 let _ = std::fs::create_dir_all(&dir);
                                 let _ = if cfg!(windows) {
                                     std::process::Command::new("explorer").arg(&dir).spawn()
@@ -8494,6 +8609,32 @@ mod tests {
         assert_eq!(shader, "CRT_TV");
     }
 
+    /// The arcade CPS section shows as "CPS1-3" with the CPS cabinet art,
+    /// while its key stays FBN (folders, settings); every section's art
+    /// stem is embedded.
+    #[test]
+    fn cps_section_title_and_every_section_has_art() {
+        let fbn = CONSOLES.iter().find(|c| c.0 == "FBN").expect("FBN section");
+        assert_eq!((fbn.1, fbn.2), ("CPS1-3", "CPS"));
+        for (key, _, stem) in CONSOLES {
+            if !stem.is_empty() {
+                assert!(ART.iter().any(|(n, _)| n == stem), "{key}: no embedded art {stem}.png");
+            }
+        }
+    }
+
+    /// Tests extract the console art into a temp folder, never into the
+    /// user's data root (every test building an EmuView extracts it).
+    #[test]
+    fn test_art_stays_out_of_the_user_data() {
+        let dir = extract_art().expect("art dir");
+        assert!(dir.starts_with(std::env::temp_dir()), "{}", dir.display());
+        if let Some(root) = settings::data_root() {
+            assert!(!dir.starts_with(root));
+        }
+        assert!(dir.join("32X.png").is_file() && dir.join("CPS.png").is_file());
+    }
+
     /// The cover-layout icon shows (and clicks) only over the cover list,
     /// never over the game screen.
     #[test]
@@ -8576,12 +8717,88 @@ mod tests {
         assert_eq!(fill_target(1, pic, view, true), 1.0, "an explicit fill still fills");
     }
 
+    /// Sega 32X: its own section beside Genesis with its art, the built-in
+    /// AruanGEN row above the RetroArch card with the core selector,
+    /// AruanGEN as the default handler, its own core catalog.
+    #[test]
+    fn sega32x_section_runs_through_retroarch() {
+        let i = CONSOLES.iter().position(|c| c.0 == SEGA32X_SECTION).expect("32X section");
+        assert_eq!((CONSOLES[i].1, CONSOLES[i].2), ("Sega 32X", "32X"));
+        assert_eq!(CONSOLES[i - 1].0, GENESIS_SECTION, "placed next to Genesis");
+        assert!(ART.iter().any(|(n, _)| *n == "32X"));
+        assert_eq!(fallback_handler(SEGA32X_SECTION), Some(ARUANGEN_HANDLER));
+        assert_eq!(embedded_handler(SEGA32X_SECTION), Some((ARUANGEN_HANDLER, "AruanGEN")));
+        let spec = handler_spec(SEGA32X_SECTION).expect("handler card");
+        assert_eq!(spec.handler, RETROARCH_HANDLER);
+        assert_eq!(card_body_h(SEGA32X_SECTION), 228.0 + 104.0, "built-in row + RetroArch row + core selector");
+        let section = libretro::Section::from_key(SEGA32X_SECTION).expect("core section");
+        let mut cfg = settings::Emulation::default();
+        *selected_core(&mut cfg, section) = "picodrive_libretro".into();
+        assert_eq!(cfg.selected_32x_core, "picodrive_libretro");
+        assert_eq!(selected_core_id(&cfg, section), "picodrive_libretro");
+        assert_eq!(cfg.selected_genesis_core, "", "Genesis keeps its own choice");
+        // Plain .bin stays Genesis's; .32x and archives are 32X's.
+        let pats = section_patterns(SEGA32X_SECTION);
+        assert!(pats.contains(&"32x") && !pats.contains(&"bin"));
+    }
+
+    /// The 32X folder scan takes .32x files, archives, and a .bin only
+    /// when its header is a 32X one ("SEGA 32X" system field, or the
+    /// "MARS" security code for a cart whose field says Mega Drive);
+    /// Mega Drive files stay out.
+    #[test]
+    fn sega32x_scan_picks_32x_files_and_32x_headers() {
+        let base = std::env::temp_dir().join(format!("aes_scan_32x_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        let image = |system: &[u8; 16], mars: bool| {
+            let mut x = vec![0u8; 0x400];
+            x[0x100..0x110].copy_from_slice(system);
+            if mars {
+                x[0x3C0..0x3D0].copy_from_slice(b"MARS CHECK MODE ");
+            }
+            x
+        };
+        std::fs::write(base.join("Chaotix (USA).32x"), image(b"SEGA 32X        ", true)).unwrap();
+        std::fs::write(base.join("sub").join("Doom.bin"), image(b"SEGA 32X      JU", true)).unwrap();
+        std::fs::write(base.join("FIFA 96.bin"), image(b"SEGA MEGA DRIVE ", true)).unwrap();
+        std::fs::write(base.join("Sonic.bin"), image(b"SEGA MEGA DRIVE ", false)).unwrap();
+        std::fs::write(base.join("Sonic.md"), image(b"SEGA MEGA DRIVE ", false)).unwrap();
+        std::fs::write(base.join("Pack.zip"), b"x").unwrap();
+        let found = scan_rom_folder(&base, SEGA32X_SECTION);
+        let _ = std::fs::remove_dir_all(&base);
+        let names: Vec<String> = found
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        for want in ["Chaotix (USA).32x", "Doom.bin", "FIFA 96.bin", "Pack.zip"] {
+            assert!(names.iter().any(|n| n == want), "{want} missing from {names:?}");
+        }
+        for skip in ["Sonic.bin", "Sonic.md"] {
+            assert!(!names.iter().any(|n| n == skip), "{skip} wrongly taken: {names:?}");
+        }
+    }
+
+    /// A section the saved strip order doesn't know (added by a newer
+    /// build) lands after its catalog predecessor, not at the end; saved
+    /// positions are kept; no saved order = catalog order.
+    #[test]
+    fn new_sections_join_the_saved_order_beside_their_relatives() {
+        let saved: Vec<String> = ["PSX", "GENESIS", "NES", "3DS"].iter().map(|s| s.to_string()).collect();
+        let mut keys: Vec<&str> = vec!["3DS", "NES", "32X", "PSX", "GENESIS"];
+        keys.sort_by_key(|k| section_sort_key(k, &saved));
+        assert_eq!(keys, ["PSX", "GENESIS", "32X", "NES", "3DS"]);
+        let mut all: Vec<&str> = CONSOLES.iter().rev().map(|c| c.0).collect();
+        all.sort_by_key(|k| section_sort_key(k, &[]));
+        assert_eq!(all, CONSOLES.iter().map(|c| c.0).collect::<Vec<_>>());
+    }
+
     /// A built-in core is the default for its section until the user
     /// picks an external emulator — 3DS included now that AruanNEX runs
     /// its games; a pinned external handler still wins.
     #[test]
     fn built_in_cores_are_the_default_until_an_external_is_picked() {
-        for key in [PSX_SECTION, FBN_SECTION, NES_SECTION, SNES_SECTION, N64_SECTION, GBA_SECTION, THREE_DS_SECTION, GENESIS_SECTION] {
+        for key in [PSX_SECTION, FBN_SECTION, NES_SECTION, SNES_SECTION, N64_SECTION, GBA_SECTION, THREE_DS_SECTION, GENESIS_SECTION, SEGA32X_SECTION] {
             let (h, _) = embedded_handler(key).expect("has a built-in core");
             assert_eq!(fallback_handler(key), Some(h), "{key}");
         }
@@ -8595,6 +8812,10 @@ mod tests {
         emu.loaded_key = Some(GENESIS_SECTION.to_string());
         assert_eq!(emu.active_handler(&cfg).as_deref(), Some(ARUANGEN_HANDLER));
         cfg.default_handlers.insert(GENESIS_SECTION.to_string(), RETROARCH_HANDLER.to_string());
+        assert_eq!(emu.active_handler(&cfg).as_deref(), Some(RETROARCH_HANDLER));
+        emu.loaded_key = Some(SEGA32X_SECTION.to_string());
+        assert_eq!(emu.active_handler(&cfg).as_deref(), Some(ARUANGEN_HANDLER), "32X: AruanGEN");
+        cfg.default_handlers.insert(SEGA32X_SECTION.to_string(), RETROARCH_HANDLER.to_string());
         assert_eq!(emu.active_handler(&cfg).as_deref(), Some(RETROARCH_HANDLER));
         assert_eq!(fallback_handler(PSP_SECTION), Some(RETROARCH_HANDLER), "no built-in core");
     }
@@ -8703,6 +8924,48 @@ mod tests {
         let (_, _, src) = StatsSource::Builtin { core: "AruanGEN", gpu: false }.labels();
         assert_eq!(src, "AruanGEN (CPU Renderer)");
         drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The 32X section launches AruanGEN's 32X: a 32X image starts (with
+    /// the built-in boot by default, the real-BIOS choice falling back
+    /// with a note when its files are missing); a file the 32X core
+    /// refuses — a plain Mega Drive image included — goes to RetroArch
+    /// unpinned and shows the error pinned.
+    #[test]
+    fn sega32x_defaults_to_embedded_gen_with_retroarch_fallback() {
+        let dir = std::env::temp_dir().join(format!("aes_32x_launch_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let md = dir.join("sonic.bin");
+        let mut img = vec![0u8; 0x4000];
+        img[0x100..0x110].copy_from_slice(b"SEGA MEGA DRIVE ");
+        std::fs::write(&md, &img).unwrap();
+        let mut cfg = settings::Emulation::default();
+        assert!(!cfg.sega32x_real_bios, "no BIOS by default");
+        let mut emu = EmuView::new();
+        emu.loaded_key = Some(SEGA32X_SECTION.to_string());
+        emu.launch(&cfg, &md);
+        assert_eq!(emu.embedded_fallback.as_deref(), Some(md.as_path()));
+        assert_eq!(emu.notice.as_deref(), Some("Preparing AruanGEN…"));
+        let res = emu.launch_rx.take().expect("worker started").recv().unwrap();
+        assert!(res.is_err(), "a Mega Drive image is not the 32X core's (→ RetroArch)");
+        // A 32X image runs on the 32X, even with the real BIOS asked for
+        // but absent (the test BIOS folder is an empty temp one).
+        let x = dir.join("game.32x");
+        img[0x100..0x110].copy_from_slice(b"SEGA 32X        ");
+        std::fs::write(&x, &img).unwrap();
+        cfg.sega32x_real_bios = true;
+        emu.launch(&cfg, &x);
+        let s = emu.launch_rx.take().expect("worker started").recv().unwrap().expect("32X session");
+        let ms = s.md().expect("AruanGEN session");
+        assert!(ms.take_state_msg().is_some_and(|m| m.contains("built-in")));
+        assert_eq!(s.builtin_core(), Some(("AruanGEN", false)));
+        drop(s);
+        // Pinned to the built-in core: no fallback, the error is shown.
+        cfg.default_handlers.insert(SEGA32X_SECTION.to_string(), ARUANGEN_HANDLER.to_string());
+        emu.launch(&cfg, &md);
+        assert_eq!(emu.embedded_fallback, None);
+        let _ = emu.launch_rx.take().expect("worker started").recv().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

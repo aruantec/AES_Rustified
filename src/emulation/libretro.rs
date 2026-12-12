@@ -26,6 +26,7 @@ pub enum Section {
     N64,
     Nes,
     Genesis,
+    Sega32x,
     Snes,
     Gba,
     Psp,
@@ -35,8 +36,8 @@ pub enum Section {
 }
 
 impl Section {
-    /// Section key ("3DS", "N64", "NES", "GENESIS", "SNES", "GBA",
-    /// "PSP", "SATURN", "FBN", "ARCADE") → core section. `None` for
+    /// Section key ("3DS", "N64", "NES", "GENESIS", "32X", "SNES",
+    /// "GBA", "PSP", "SATURN", "FBN", "ARCADE") → core section. `None` for
     /// sections with no RetroArch handler.
     pub fn from_key(key: &str) -> Option<Self> {
         match key {
@@ -44,6 +45,7 @@ impl Section {
             "N64" => Some(Self::N64),
             "NES" => Some(Self::Nes),
             "GENESIS" => Some(Self::Genesis),
+            "32X" => Some(Self::Sega32x),
             "SNES" => Some(Self::Snes),
             "GBA" => Some(Self::Gba),
             "PSP" => Some(Self::Psp),
@@ -66,6 +68,7 @@ impl Section {
             Self::N64 => "N64",
             Self::Nes => "NES",
             Self::Genesis => "GENESIS",
+            Self::Sega32x => "32X",
             Self::Snes => "SNES",
             Self::Gba => "GBA",
             Self::Psp => "PSP",
@@ -81,6 +84,7 @@ impl Section {
             Self::N64 => "n64_cores.json",
             Self::Nes => "nes_cores.json",
             Self::Genesis => "genesis_cores.json",
+            Self::Sega32x => "32x_cores.json",
             Self::Snes => "snes_cores.json",
             Self::Gba => "gba_cores.json",
             Self::Psp => "psp_cores.json",
@@ -96,6 +100,7 @@ impl Section {
             Self::N64 => "N64",
             Self::Nes => "NES",
             Self::Genesis => "Genesis",
+            Self::Sega32x => "32X",
             Self::Snes => "SNES",
             Self::Gba => "GBA",
             Self::Psp => "PSP",
@@ -113,12 +118,24 @@ impl Section {
             Self::N64 => is_n64_info(fields),
             Self::Nes => is_nes_info(fields),
             Self::Genesis => is_genesis_info(fields),
+            Self::Sega32x => is_32x_info(fields),
             Self::Snes => is_snes_info(fields),
             Self::Gba => is_gba_info(fields),
             Self::Psp => is_psp_info(fields),
             Self::Saturn => is_saturn_info(fields),
             Self::FbNeo => is_fbneo_info(fields),
             Self::Arcade => is_mame_info(fields),
+        }
+    }
+
+    /// Cores listed first (and so the implicit default) in this
+    /// section, ahead of the display-name order. 32X: PicoDrive runs
+    /// the add-on without firmware, while BlastEm (alphabetically first)
+    /// needs the 32X BIOS dumps in the system dir.
+    fn preferred_cores(self) -> &'static [&'static str] {
+        match self {
+            Self::Sega32x => &["picodrive_libretro"],
+            _ => &[],
         }
     }
 }
@@ -208,7 +225,7 @@ pub fn installed_cores(section: Section) -> Vec<CoreInfo> {
         return Vec::new();
     };
     cores.retain(|c| c.core_path.is_file() && c.info_path.is_file());
-    sort_cores(&mut cores);
+    sort_cores(section, &mut cores);
     cores
 }
 
@@ -334,7 +351,7 @@ fn install_cores(section: Section, progress: &CoreDownload) -> Result<String, St
             failures.join("\n")
         });
     }
-    sort_cores(&mut installed);
+    sort_cores(section, &mut installed);
     let manifest = serde_json::to_vec_pretty(&installed)
         .map_err(|e| format!("Cannot serialize {} core catalog: {e}", section.label()))?;
     std::fs::write(root.join(section.catalog()), manifest)
@@ -589,7 +606,9 @@ fn is_nes_info(fields: &std::collections::BTreeMap<String, String>) -> bool {
 /// blastem. Meta must name a 16-bit Sega system (the token set
 /// covers "Sega - MS/GG/MD/CD" and "Mega Drive" spellings) and the
 /// extension list must carry a Genesis container — Saturn/Game Gear
-/// cores stay out on both axes.
+/// cores stay out on both axes. 32X metadata / `.32x` alone don't
+/// count: a 32X-only core belongs to the 32X section (`is_32x_info`);
+/// PicoDrive and BlastEm qualify for both on their Mega Drive side.
 fn is_genesis_info(fields: &std::collections::BTreeMap<String, String>) -> bool {
     let system = fields.get("systemname").map(String::as_str).unwrap_or("");
     let database = fields.get("database").map(String::as_str).unwrap_or("");
@@ -604,7 +623,7 @@ fn is_genesis_info(fields: &std::collections::BTreeMap<String, String>) -> bool 
                 .trim_start_matches('.')
                 .to_ascii_lowercase()
                 .as_str(),
-            "md" | "gen" | "smd" | "32x" | "68k" | "sg"
+            "md" | "gen" | "smd" | "68k" | "sg"
         )
     });
     let meta = [system, database, display].iter().any(|v| {
@@ -614,12 +633,36 @@ fn is_genesis_info(fields: &std::collections::BTreeMap<String, String>) -> bool 
             || lower.contains("megadrive")
             || lower.contains("mega cd")
             || lower.contains("sega cd")
-            || lower.contains("32x")
             || lower
                 .split(|c: char| !c.is_ascii_alphanumeric())
                 .any(|t| t == "md")
     });
     has_gen_extension && meta
+}
+
+/// Sega 32X counterpart — PicoDrive ("Sega 8/16-bit + 32X", database
+/// "Sega - 32X"), BlastEm ("MS/GG/MD/CD/32X") and jgenesis (database
+/// "Sega - 32X"). Meta must carry a "32x" TOKEN in systemname /
+/// database / display_name and the extension list a `.32x` — Genesis
+/// Plus GX (MD only, "Only the 32X is not supported") fails both, and
+/// Saturn cores never mention the add-on.
+fn is_32x_info(fields: &std::collections::BTreeMap<String, String>) -> bool {
+    let system = fields.get("systemname").map(String::as_str).unwrap_or("");
+    let database = fields.get("database").map(String::as_str).unwrap_or("");
+    let display = fields.get("display_name").map(String::as_str).unwrap_or("");
+    let extensions = fields
+        .get("supported_extensions")
+        .map(String::as_str)
+        .unwrap_or("");
+    let has_32x_extension = extensions
+        .split('|')
+        .any(|e| e.trim().trim_start_matches('.').eq_ignore_ascii_case("32x"));
+    let meta = [system, database, display].iter().any(|v| {
+        v.to_ascii_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|t| t == "32x")
+    });
+    has_32x_extension && meta
 }
 
 /// SNES counterpart — snes9x/bsnes/mesen-s. "snes" appears in core
@@ -932,11 +975,22 @@ fn download_file(
     Ok(())
 }
 
-fn sort_cores(cores: &mut [CoreInfo]) {
+fn sort_cores(section: Section, cores: &mut [CoreInfo]) {
+    let rank = |c: &CoreInfo| {
+        section
+            .preferred_cores()
+            .iter()
+            .position(|p| c.id.eq_ignore_ascii_case(p))
+            .unwrap_or(usize::MAX)
+    };
     cores.sort_by(|a, b| {
-        a.display_name
-            .to_lowercase()
-            .cmp(&b.display_name.to_lowercase())
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| {
+                a.display_name
+                    .to_lowercase()
+                    .cmp(&b.display_name.to_lowercase())
+            })
             .then_with(|| a.id.cmp(&b.id))
     });
 }
@@ -950,9 +1004,9 @@ fn set_progress(progress: &CoreDownload, stage: &str, fraction: f32) {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_3ds_info, is_fbneo_info, is_gba_info, is_genesis_info, is_mame_info, is_n64_info,
-        is_nes_info, is_psp_info, is_saturn_info, is_snes_info, parse_info_fields, select_core,
-        CoreInfo,
+        is_32x_info, is_3ds_info, is_fbneo_info, is_gba_info, is_genesis_info, is_mame_info,
+        is_n64_info, is_nes_info, is_psp_info, is_saturn_info, is_snes_info, parse_info_fields,
+        select_core, sort_cores, CoreInfo, Section,
     };
 
     #[test]
@@ -1147,6 +1201,95 @@ mod tests {
             "#,
         );
         assert!(!is_genesis_info(&sms));
+    }
+
+    /// The 32X filter, on the real buildbot metadata: PicoDrive, BlastEm
+    /// and jgenesis list the add-on; Genesis Plus GX (Mega Drive only)
+    /// and a Saturn core don't. A 32X-only core stays out of Genesis.
+    #[test]
+    fn sega32x_info_filter_accepts_picodrive_rejects_md_only_and_saturn() {
+        let picodrive = parse_info_fields(
+            r#"
+                display_name = "Sega - MS/GG/MD/CD/32X (PicoDrive)"
+                supported_extensions = "bin|gen|smd|md|32x|cue|iso|chd|sms|gg|sg|sc|m3u|68k|sgd|pco"
+                corename = "PicoDrive"
+                systemname = "Sega 8/16-bit + 32X (Various)"
+                database = "Sega - Master System - Mark III|Sega - Game Gear|Sega - Mega-CD - Sega CD|Sega - Mega Drive - Genesis|Sega - PICO|Sega - 32X"
+            "#,
+        );
+        assert!(is_32x_info(&picodrive));
+        // PicoDrive legitimately serves both sections.
+        assert!(is_genesis_info(&picodrive));
+        let blastem = parse_info_fields(
+            r#"
+                display_name = "Sega - MS/GG/MD/CD/32X (BlastEm)"
+                supported_extensions = "md|gen|smd|32x|sms|gg|sg|sg1|sc|sc3|sf7|col|cue|toc|iso|chd|vgm|vgz|flac|wav|bin|rom|gz"
+                systemname = "Sega 8/16-bit (Various)"
+                database = "Sega - 32X|Sega - Game Gear|Sega - Master System - Mark III|Sega - Mega Drive - Genesis|Sega - Mega-CD - Sega CD|Sega - PICO|Sega - SG-1000"
+            "#,
+        );
+        assert!(is_32x_info(&blastem));
+        let genplusgx = parse_info_fields(
+            r#"
+                display_name = "Sega - MS/GG/MD/CD (Genesis Plus GX)"
+                supported_extensions = "mdx|md|smd|gen|bin|cue|iso|sms|bms|gg|sg|68k|sgd|chd|m3u"
+                corename = "Genesis Plus GX"
+                systemname = "Sega 8/16-bit (Various)"
+                database = "Sega - Game Gear|Sega - Master System - Mark III|Sega - Mega-CD - Sega CD|Sega - Mega Drive - Genesis|Sega - PICO|Sega - SG-1000"
+            "#,
+        );
+        assert!(!is_32x_info(&genplusgx));
+        assert!(is_genesis_info(&genplusgx));
+        let saturn = parse_info_fields(
+            r#"
+                corename = "Beetle Saturn"
+                display_name = "Sega - Saturn (Beetle Saturn)"
+                systemname = "Sega Saturn"
+                database = "Sega - Saturn"
+                supported_extensions = "cue|ccd|chd|iso|img|mds|toc|m3u"
+            "#,
+        );
+        assert!(!is_32x_info(&saturn));
+        // 32X metadata without a .32x extension is no use.
+        let no_ext = parse_info_fields(
+            r#"
+                display_name = "Sega - 32X (Test)"
+                systemname = "Sega 32X"
+                supported_extensions = "bin|md"
+            "#,
+        );
+        assert!(!is_32x_info(&no_ext));
+        // A 32X-only core is not a Genesis core.
+        let only_32x = parse_info_fields(
+            r#"
+                display_name = "Sega - 32X (Mars Test)"
+                systemname = "Sega 32X"
+                database = "Sega - 32X"
+                supported_extensions = "32x"
+            "#,
+        );
+        assert!(is_32x_info(&only_32x));
+        assert!(!is_genesis_info(&only_32x));
+    }
+
+    /// PicoDrive is the 32X default (no firmware needed) even though
+    /// BlastEm sorts first by name; other sections keep the name order.
+    #[test]
+    fn sega32x_prefers_picodrive_as_the_default_core() {
+        let core = |id: &str, name: &str| CoreInfo {
+            id: id.into(),
+            display_name: name.into(),
+            ..Default::default()
+        };
+        let mut cores = vec![
+            core("picodrive_libretro", "Sega - MS/GG/MD/CD/32X (PicoDrive)"),
+            core("blastem_libretro", "Sega - MS/GG/MD/CD/32X (BlastEm)"),
+        ];
+        sort_cores(Section::Sega32x, &mut cores);
+        assert_eq!(cores[0].id, "picodrive_libretro");
+        assert_eq!(select_core(&cores, "").unwrap().id, "picodrive_libretro");
+        sort_cores(Section::Genesis, &mut cores);
+        assert_eq!(cores[0].id, "blastem_libretro");
     }
 
     #[test]
@@ -1440,7 +1583,8 @@ mod tests {
         // same string — a mapping slip shows the wrong card's
         // progress or refreshes the wrong catalog.
         for key in [
-            "3DS", "N64", "NES", "GENESIS", "SNES", "GBA", "PSP", "SATURN", "FBN", "ARCADE",
+            "3DS", "N64", "NES", "GENESIS", "32X", "SNES", "GBA", "PSP", "SATURN", "FBN",
+            "ARCADE",
         ] {
             let section = super::Section::from_key(key).unwrap();
             assert_eq!(section.key(), key);

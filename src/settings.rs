@@ -502,6 +502,12 @@ pub struct Emulation {
     pub selected_nes_core: String,
     /// Same for the Genesis section — `Emulators/GENESIS/Libretro`.
     pub selected_genesis_core: String,
+    /// Same for the Sega 32X section — `Emulators/32X/Libretro`.
+    pub selected_32x_core: String,
+    /// The built-in 32X core boots with Sega's boot ROMs from
+    /// `Emulators/32X/AruanGEN/bios` instead of its own start-up. Off by
+    /// default — no BIOS is needed; missing files fall back at launch.
+    pub sega32x_real_bios: bool,
     /// Same for the SNES section — `Emulators/SNES/Libretro`.
     pub selected_snes_core: String,
     /// Same for the GBA section — `Emulators/GBA/Libretro`.
@@ -510,7 +516,7 @@ pub struct Emulation {
     pub selected_psp_core: String,
     /// Same for the Saturn section — `Emulators/SATURN/Libretro`.
     pub selected_saturn_core: String,
-    /// Same for the Final Burn Neo section — `Emulators/FBN/Libretro`.
+    /// Same for the CPS1-3 section (key `FBN`) — `Emulators/FBN/Libretro`.
     pub selected_fbn_core: String,
     /// Same for the Arcade section — `Emulators/ARCADE/Libretro`.
     pub selected_arcade_core: String,
@@ -734,6 +740,8 @@ impl Default for Emulation {
             selected_n64_core: String::new(),
             selected_nes_core: String::new(),
             selected_genesis_core: String::new(),
+            selected_32x_core: String::new(),
+            sega32x_real_bios: false,
             selected_snes_core: String::new(),
             selected_gba_core: String::new(),
             selected_psp_core: String::new(),
