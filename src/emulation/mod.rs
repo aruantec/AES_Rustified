@@ -15,6 +15,7 @@ pub mod cps;
 pub mod n64;
 pub mod nes;
 pub mod gba;
+pub mod genesis;
 pub mod n3ds;
 pub mod snes;
 pub mod psx;
@@ -108,6 +109,10 @@ const ARUANCPSX_HANDLER: &str = "aruancpsx";
 /// can't run (unsupported boards, FDS) fall back to RetroArch unless
 /// it was pinned.
 const ARUANNEX_HANDLER: &str = "aruannex";
+/// The embedded in-process Mega Drive / Genesis core — no exe, no
+/// firmware. Files it can't run (32X, SG-1000, .7z) fall back to
+/// RetroArch unless it was pinned.
+const ARUANGEN_HANDLER: &str = "aruangen";
 const ARCADE_SECTION: &str = "ARCADE";
 const RETROARCH_HANDLER: &str = "retroarch";
 
@@ -332,10 +337,7 @@ fn fallback_handler(key: &str) -> Option<&'static str> {
         GCN_SECTION | WII_SECTION => DOLPHIN_HANDLER,
         WIIU_SECTION => CEMU_HANDLER,
         SWITCH_SECTION => EDEN_HANDLER,
-        GENESIS_SECTION
-        | PSP_SECTION
-        | SATURN_SECTION
-        | ARCADE_SECTION => RETROARCH_HANDLER,
+        PSP_SECTION | SATURN_SECTION | ARCADE_SECTION => RETROARCH_HANDLER,
         _ => return None,
     })
 }
@@ -369,7 +371,10 @@ fn aes_icon_rgba() -> Vec<u8> {
 /// app, no executable) — its section shows the AES icon on the setup
 /// tile, which is display-only: there is nothing to launch.
 fn is_builtin_handler(handler: &str) -> bool {
-    handler == ARUANPSX_HANDLER || handler == ARUANCPSX_HANDLER || handler == ARUANNEX_HANDLER
+    handler == ARUANPSX_HANDLER
+        || handler == ARUANCPSX_HANDLER
+        || handler == ARUANNEX_HANDLER
+        || handler == ARUANGEN_HANDLER
 }
 
 /// The embedded (in-process) handler a section card offers above
@@ -380,6 +385,7 @@ fn embedded_handler(key: &str) -> Option<(&'static str, &'static str)> {
         PSX_SECTION => Some((ARUANPSX_HANDLER, "AruanPSX")),
         FBN_SECTION => Some((ARUANCPSX_HANDLER, "AruanCPSX")),
         NES_SECTION | SNES_SECTION | N64_SECTION | GBA_SECTION | THREE_DS_SECTION => Some((ARUANNEX_HANDLER, "AruanNEX")),
+        GENESIS_SECTION => Some((ARUANGEN_HANDLER, "AruanGEN")),
         _ => None,
     }
 }
@@ -449,6 +455,7 @@ state_slots!(cps::Session);
 state_slots!(nes::Session);
 state_slots!(snes::Session);
 state_slots!(gba::Session);
+state_slots!(genesis::Session);
 state_slots!(n64::Session);
 state_slots!(n3ds::Session);
 
@@ -463,6 +470,7 @@ pub enum Session {
     Nes(nes::Session),
     Snes(snes::Session),
     Gba(gba::Session),
+    Md(genesis::Session),
     N3ds(n3ds::Session),
     N64(n64::Session),
 }
@@ -477,6 +485,7 @@ impl Session {
             Self::N64(s) => &s.game,
             Self::Snes(s) => &s.game,
             Self::Gba(s) => &s.game,
+            Self::Md(s) => &s.game,
             Self::N3ds(s) => &s.game,
         }
     }
@@ -490,6 +499,7 @@ impl Session {
             Self::N64(s) => s.status(),
             Self::Snes(s) => s.status(),
             Self::Gba(s) => s.status(),
+            Self::Md(s) => s.status(),
             Self::N3ds(s) => s.status(),
         }
     }
@@ -503,6 +513,7 @@ impl Session {
             Self::N64(s) => s.frames(),
             Self::Snes(s) => s.frames(),
             Self::Gba(s) => s.frames(),
+            Self::Md(s) => s.frames(),
             Self::N3ds(s) => s.frames(),
         }
     }
@@ -516,6 +527,7 @@ impl Session {
             Self::N64(s) => s.gpu_state(),
             Self::Snes(s) => s.gpu_state(),
             Self::Gba(s) => s.gpu_state(),
+            Self::Md(s) => s.gpu_state(),
             Self::N3ds(s) => s.gpu_state(),
         }
     }
@@ -529,6 +541,7 @@ impl Session {
             Self::N64(s) => s.render(),
             Self::Snes(s) => s.render(),
             Self::Gba(s) => s.render(),
+            Self::Md(s) => s.render(),
             Self::N3ds(s) => s.render(),
         }
     }
@@ -542,6 +555,7 @@ impl Session {
             Self::N64(s) => s.stop(),
             Self::Snes(s) => s.stop(),
             Self::Gba(s) => s.stop(),
+            Self::Md(s) => s.stop(),
             Self::N3ds(s) => s.stop(),
         }
     }
@@ -555,6 +569,7 @@ impl Session {
             Self::N64(s) => s.set_paused(on),
             Self::Snes(s) => s.set_paused(on),
             Self::Gba(s) => s.set_paused(on),
+            Self::Md(s) => s.set_paused(on),
             Self::N3ds(s) => s.set_paused(on),
         }
     }
@@ -568,6 +583,7 @@ impl Session {
             Self::N64(s) => s.is_paused(),
             Self::Snes(s) => s.is_paused(),
             Self::Gba(s) => s.is_paused(),
+            Self::Md(s) => s.is_paused(),
             Self::N3ds(s) => s.is_paused(),
         }
     }
@@ -586,13 +602,14 @@ impl Session {
             Self::N3ds(s) => Some(("AruanNEX", s.gpu_active())),
             Self::N64(s) => Some(("AruanNEX", s.gpu_active())),
             Self::Nes(_) | Self::Snes(_) | Self::Gba(_) => Some(("AruanNEX", false)),
+            Self::Md(_) => Some(("AruanGEN", false)),
         }
     }
 
     pub fn embedded(&self) -> bool {
         match self {
             Self::External(s) => s.embedded(),
-            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::N3ds(_) | Self::N64(_) => true,
+            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::Md(_) | Self::N3ds(_) | Self::N64(_) => true,
         }
     }
 
@@ -626,6 +643,7 @@ impl Session {
             Self::N64(s) => s.finished(),
             Self::Snes(s) => s.finished(),
             Self::Gba(s) => s.finished(),
+            Self::Md(s) => s.finished(),
             Self::N3ds(s) => s.finished(),
         }
     }
@@ -635,7 +653,7 @@ impl Session {
     pub fn external(&self) -> Option<&xenia::Session> {
         match self {
             Self::External(s) => Some(s),
-            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::N3ds(_) | Self::N64(_) => None,
+            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::Md(_) | Self::N3ds(_) | Self::N64(_) => None,
         }
     }
 
@@ -649,6 +667,7 @@ impl Session {
             Self::N64(s) => Some(s),
             Self::Snes(s) => Some(s),
             Self::Gba(s) => Some(s),
+            Self::Md(s) => Some(s),
             Self::N3ds(s) => Some(s),
             Self::External(_) => None,
         }
@@ -658,6 +677,15 @@ impl Session {
     pub fn cps(&self) -> Option<&cps::Session> {
         match self {
             Self::Cps(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// The embedded Mega Drive session — the controller-type and region
+    /// menus.
+    pub fn md(&self) -> Option<&genesis::Session> {
+        match self {
+            Self::Md(s) => Some(s),
             _ => None,
         }
     }
@@ -685,7 +713,7 @@ impl Session {
     pub fn send_activation(&self) -> usize {
         match self {
             Self::External(s) => s.send_activation(),
-            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::N3ds(_) | Self::N64(_) => 0,
+            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::Md(_) | Self::N3ds(_) | Self::N64(_) => 0,
         }
     }
 }
@@ -1567,7 +1595,7 @@ impl EmuView {
     /// has no window to tunnel into (its pad reads egui key state
     /// directly), so the flag only ever clears there.
     pub fn toggle_input_tunnel(&mut self) {
-        if matches!(self.session, Some(Session::Psx(_) | Session::Cps(_) | Session::Nes(_) | Session::Snes(_) | Session::Gba(_) | Session::N3ds(_) | Session::N64(_))) {
+        if matches!(self.session, Some(Session::Psx(_) | Session::Cps(_) | Session::Nes(_) | Session::Snes(_) | Session::Gba(_) | Session::Md(_) | Session::N3ds(_) | Session::N64(_))) {
             self.input_tun = false;
             return;
         }
@@ -1883,7 +1911,7 @@ impl EmuView {
                     EDEN_HANDLER => emu_dl::eden_exe(),
                     RETROARCH_HANDLER => emu_dl::retroarch_exe(),
                     // Built-in cores — there's no executable at all.
-                    ARUANPSX_HANDLER | ARUANCPSX_HANDLER | ARUANNEX_HANDLER => None,
+                    ARUANPSX_HANDLER | ARUANCPSX_HANDLER | ARUANNEX_HANDLER | ARUANGEN_HANDLER => None,
                     _ => None,
                 }
             };
@@ -1919,11 +1947,12 @@ impl EmuView {
             "launch request game={} handler={handler:?}",
             game.display()
         ));
-        // Embedded AruanCPSX / AruanNEX — no exe, no firmware. Unpinned
-        // (the section's fallback default), a game the core can't run
-        // goes to RetroArch.
-        if matches!(handler.as_deref(), Some(ARUANCPSX_HANDLER | ARUANNEX_HANDLER)) {
+        // Embedded AruanCPSX / AruanNEX / AruanGEN — no exe, no firmware.
+        // Unpinned (the section's fallback default), a game the core
+        // can't run goes to RetroArch.
+        if matches!(handler.as_deref(), Some(ARUANCPSX_HANDLER | ARUANNEX_HANDLER | ARUANGEN_HANDLER)) {
             let nes = handler.as_deref() == Some(ARUANNEX_HANDLER);
+            let md = handler.as_deref() == Some(ARUANGEN_HANDLER);
             // One handler, two consoles: the section picks the core.
             let snes = nes && self.loaded_key.as_deref() == Some(SNES_SECTION);
             let n64 = nes && self.loaded_key.as_deref() == Some(N64_SECTION);
@@ -1940,7 +1969,9 @@ impl EmuView {
             let (tx, rx) = mpsc::channel();
             let g = game.to_path_buf();
             std::thread::spawn(move || {
-                let s = if n64 {
+                let s = if md {
+                    genesis::Session::start(&g).map(Session::Md)
+                } else if n64 {
                     n64::Session::start(&g).map(Session::N64)
                 } else if gba {
                     gba::Session::start(&g).map(Session::Gba)
@@ -1958,7 +1989,16 @@ impl EmuView {
             self.launch_rx = Some(rx);
             // The N64 / 3DS sessions return at once (their workers load
             // the game): no launch text flashing over the carousel.
-            self.notice = (!n64 && !n3ds).then(|| if nes { "Preparing AruanNEX…" } else { "Preparing AruanCPSX…" }.into());
+            self.notice = (!n64 && !n3ds).then(|| {
+                if md {
+                    "Preparing AruanGEN…"
+                } else if nes {
+                    "Preparing AruanNEX…"
+                } else {
+                    "Preparing AruanCPSX…"
+                }
+                .into()
+            });
             return;
         }
         // Embedded AruanPSX — the core runs in-process: no exe to
@@ -2685,6 +2725,14 @@ pub fn view(
             &mut emu.tun_sent,
             &mut emu.pad_note,
         );
+    } else if let Some(Session::Md(ms)) = emu.session.as_mut() {
+        md_pad_input(
+            ui,
+            ms,
+            interactive && cap_a > 0.5,
+            &mut emu.tun_sent,
+            &mut emu.pad_note,
+        );
     } else {
         tunnel_input(
             ui,
@@ -2878,6 +2926,34 @@ pub fn view(
                     ] {
                         if ui.selectable_label(cs.rotation() == v, label).clicked() {
                             cs.set_rotation(v);
+                            ui.close();
+                        }
+                    }
+                });
+            }
+            // Embedded Mega Drive: the pad in port 1 (6-button by default;
+            // a few early games misread it and want the 3-button pad) and
+            // the console region, both persisted per game in its .meta.
+            if let Some(ms) = emu.session.as_ref().and_then(Session::md) {
+                ui.menu_button("Controller", |ui| {
+                    for (v, label) in [(false, "3-button"), (true, "6-button")] {
+                        if ui.selectable_label(ms.six_button() == v, label).clicked() {
+                            ms.set_six_button(v);
+                            ui.close();
+                        }
+                    }
+                });
+                let auto_label = format!("Auto ({})", genesis::region_name(ms.auto_region()));
+                ui.menu_button(format!("Region: {}", genesis::region_name(ms.region())), |ui| {
+                    for (v, label) in [
+                        (genesis::REGION_AUTO, auto_label.as_str()),
+                        (genesis::REGION_USA, "NTSC-U (Americas, 60 Hz)"),
+                        (genesis::REGION_JAPAN, "NTSC-J (Japan, 60 Hz)"),
+                        (genesis::REGION_EUROPE, "PAL (Europe, 50 Hz)"),
+                    ] {
+                        if ui.selectable_label(ms.region_choice() == v, label).clicked() {
+                            // A change restarts the console as the other model.
+                            ms.set_region_choice(v);
                             ui.close();
                         }
                     }
@@ -4547,6 +4623,43 @@ fn n3ds_touch_at(
 fn gba_pad_input(
     ui: &egui::Ui,
     session: &mut gba::Session,
+    active: bool,
+    sent: &mut u32,
+    note: &mut Option<(String, std::time::Instant)>,
+) {
+    if let Some(n) = session.gamepad.pump() {
+        *note = Some((n, std::time::Instant::now()));
+    }
+    let pad_bits = session.gamepad.bits();
+    if !active {
+        session.set_pad_bits(0);
+        session.set_turbo(false);
+        return;
+    }
+    let (bits, turbo) = pad_keys(ui);
+    if ui.input(|i| i.key_pressed(egui::Key::F9)) {
+        session.request_dump();
+        *note = Some(("Saving debug dump…".to_string(), std::time::Instant::now()));
+    }
+    if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::R)) {
+        session.request_reset();
+        *note = Some(("Reset".to_string(), std::time::Instant::now()));
+    }
+    state_keys(ui, &*session, note);
+    let bits = bits | pad_bits;
+    *sent += bits.count_ones();
+    session.set_pad_bits(bits);
+    session.set_turbo(turbo);
+    consume_pad_keys(ui);
+}
+
+/// The embedded Mega Drive's pad: the shared keyboard/gamepad map
+/// (`genesis::pad_inputs`: A / Z / X = A / B / C, Q / S / W = X / Y / Z,
+/// Enter / Backspace = Start / Mode), F9 for a debug dump and Ctrl+R for
+/// the console's reset button.
+fn md_pad_input(
+    ui: &egui::Ui,
+    session: &mut genesis::Session,
     active: bool,
     sent: &mut u32,
     note: &mut Option<(String, std::time::Instant)>,
@@ -6875,6 +6988,8 @@ pub fn settings_tab(
                                 "Runs GBA games in-process, no BIOS needed. As the unpinned default, games it can't run launch through RetroArch."
                             } else if ehandler == ARUANNEX_HANDLER && key == SNES_SECTION {
                                 "Runs SNES games in-process. As the unpinned default, coprocessor carts it can't run yet launch through RetroArch."
+                            } else if ehandler == ARUANGEN_HANDLER {
+                                "Runs Mega Drive / Genesis games in-process. As the unpinned default, 32X / SG-1000 games launch through RetroArch."
                             } else if ehandler == ARUANNEX_HANDLER {
                                 "Runs NES games in-process. As the unpinned default, games it can't run launch through RetroArch."
                             } else {
@@ -8466,7 +8581,7 @@ mod tests {
     /// its games; a pinned external handler still wins.
     #[test]
     fn built_in_cores_are_the_default_until_an_external_is_picked() {
-        for key in [PSX_SECTION, FBN_SECTION, NES_SECTION, SNES_SECTION, N64_SECTION, GBA_SECTION, THREE_DS_SECTION] {
+        for key in [PSX_SECTION, FBN_SECTION, NES_SECTION, SNES_SECTION, N64_SECTION, GBA_SECTION, THREE_DS_SECTION, GENESIS_SECTION] {
             let (h, _) = embedded_handler(key).expect("has a built-in core");
             assert_eq!(fallback_handler(key), Some(h), "{key}");
         }
@@ -8476,7 +8591,12 @@ mod tests {
         assert_eq!(emu.active_handler(&cfg).as_deref(), Some(ARUANNEX_HANDLER));
         cfg.default_handlers.insert(THREE_DS_SECTION.to_string(), RETROARCH_HANDLER.to_string());
         assert_eq!(emu.active_handler(&cfg).as_deref(), Some(RETROARCH_HANDLER));
-        assert_eq!(fallback_handler(GENESIS_SECTION), Some(RETROARCH_HANDLER), "no built-in core");
+        assert_eq!(fallback_handler(GENESIS_SECTION), Some(ARUANGEN_HANDLER));
+        emu.loaded_key = Some(GENESIS_SECTION.to_string());
+        assert_eq!(emu.active_handler(&cfg).as_deref(), Some(ARUANGEN_HANDLER));
+        cfg.default_handlers.insert(GENESIS_SECTION.to_string(), RETROARCH_HANDLER.to_string());
+        assert_eq!(emu.active_handler(&cfg).as_deref(), Some(RETROARCH_HANDLER));
+        assert_eq!(fallback_handler(PSP_SECTION), Some(RETROARCH_HANDLER), "no built-in core");
     }
 
     /// "Section cache cleared — refetching…" leaves once the refetch is
@@ -8548,6 +8668,41 @@ mod tests {
         assert_eq!(emu.embedded_fallback.as_deref(), Some(game.as_path()));
         let res = emu.launch_rx.take().expect("worker started").recv().unwrap();
         assert!(res.is_err(), "a non-GBA file must be refused (→ RetroArch)");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// GENESIS defaults to the embedded AruanGEN core; unpinned, a file it
+    /// refuses falls back to RetroArch, pinned the error shows. The card
+    /// carries the built-in row above the RetroArch one.
+    #[test]
+    fn genesis_defaults_to_embedded_gen_with_retroarch_fallback() {
+        assert!(is_builtin_handler(ARUANGEN_HANDLER));
+        assert_eq!(embedded_handler(GENESIS_SECTION), Some((ARUANGEN_HANDLER, "AruanGEN")));
+        assert_eq!(card_body_h(GENESIS_SECTION), 228.0 + 104.0);
+        let dir = std::env::temp_dir().join(format!("aes_md_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let game = dir.join("notmd.md");
+        std::fs::write(&game, b"not an image").unwrap();
+        let mut cfg = settings::Emulation::default();
+        let mut emu = EmuView::new();
+        emu.loaded_key = Some(GENESIS_SECTION.to_string());
+        emu.launch(&cfg, &game);
+        assert_eq!(emu.embedded_fallback.as_deref(), Some(game.as_path()));
+        assert_eq!(emu.notice.as_deref(), Some("Preparing AruanGEN…"));
+        let res = emu.launch_rx.take().expect("worker started").recv().unwrap();
+        assert!(res.is_err(), "a non-Genesis file must be refused (→ RetroArch)");
+        // Pinned to the built-in core: no fallback, the error is shown.
+        cfg.default_handlers.insert(GENESIS_SECTION.to_string(), ARUANGEN_HANDLER.to_string());
+        emu.launch(&cfg, &game);
+        assert_eq!(emu.embedded_fallback, None);
+        let _ = emu.launch_rx.take().expect("worker started").recv().unwrap();
+        // The stats overlay names the core.
+        let s = Session::Md(genesis::Session::dummy(game.clone()));
+        assert_eq!(s.builtin_core(), Some(("AruanGEN", false)));
+        assert!(s.embedded() && s.states().is_some() && s.md().is_some());
+        let (_, _, src) = StatsSource::Builtin { core: "AruanGEN", gpu: false }.labels();
+        assert_eq!(src, "AruanGEN (CPU Renderer)");
+        drop(s);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

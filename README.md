@@ -10,15 +10,15 @@ project, but it helps me learn.
 AES Oxide is a **multi-system emulator and multimedia player** in one app:
 
 - **Built-in emulation** — its own emulator cores run inside the app, written from public hardware
-  documentation: PlayStation (AruanPSX), Capcom CPS-1/2/3 arcade boards (AruanCPSX), and NES,
+  documentation: PlayStation (AruanPSX), Capcom CPS-1/2/3 arcade boards (AruanCPSX), NES,
   Super Nintendo with its cartridge coprocessors, Nintendo 64, Game Boy Advance and Nintendo 3DS
-  (AruanNEX). Games run in-process with save states, battery saves and debug tools; the 3DS and
-  Nintendo 64 draw on your graphics card at up to 4x resolution. No console BIOS dumps or system
-  files are needed: the PlayStation boots with **AES-PSX**, our own BIOS written from public
-  hardware documentation (AruanBX), the GBA core brings its own BIOS functions, and the 3DS core
-  runs the console's system services itself.
+  (AruanNEX), and Mega Drive / Genesis (AruanGEN). Games run in-process with save states, battery
+  saves and debug tools; the 3DS and Nintendo 64 draw on your graphics card at up to 4x
+  resolution. No console BIOS dumps or system files are needed: the PlayStation boots with
+  **AES-PSX**, our own BIOS written from public hardware documentation (AruanBX), the GBA core
+  brings its own BIOS functions, and the 3DS core runs the console's system services itself.
 - **More systems through external emulators** — Xbox and Xbox 360, Dreamcast, PS2, PS3, PS4,
-  GameCube, Wii, Wii U and Switch, plus RetroArch for Genesis, PSP, Saturn and MAME arcade (and
+  GameCube, Wii, Wii U and Switch, plus RetroArch for PSP, Saturn and MAME arcade (and
   as the fallback for games a built-in core can't run): each launches in its emulator and is
   captured into the same view, with managed downloads and per-game settings.
 - **A game library** — section strips and cover grids, metadata and box-art lookup, per-game
@@ -127,6 +127,7 @@ to RetroArch (install the matching RetroArch core from the section card).
 | N64 | AruanNEX | Nothing — the console's boot ROM is not needed. Saves (EEPROM, SRAM, FlashRAM, Controller Pak) live in `Emulators\N64\AruanNEX\saves`; save files from another emulator that sit next to the ROM under the same name (`.eep`/`.eeprom`, `.sra`/`.ram`, `.fla`, `.mpk`/`.pak`) are imported on the first launch |
 | 3DS | AruanNEX | Decrypted games (`.3ds`/`.cci`, `.cxi`, `.cia`, `.3dsx`) — no system files, firmware or console keys. Saves live in `Emulators\3DS\AruanNEX\saves` |
 | GBA | AruanNEX | Nothing — no BIOS dump is needed. Saves (SRAM, Flash, EEPROM) live in `Emulators\GBA\AruanNEX\saves` and are detected automatically; a `.sav` file next to the ROM under the same name is imported on the first launch. The cartridge clock (e.g. Pokémon Ruby / Sapphire) follows your PC's local time |
+| GENESIS | AruanGEN | Nothing — Mega Drive / Genesis cartridges (`.md`, `.gen`, `.bin`, `.smd`, plain or zipped) run as-is. Battery saves (SRAM, EEPROM) live in `Emulators\GENESIS\AruanGEN\saves`; a `.srm` (or `.sav`) file next to the ROM under the same name is imported on the first launch. 32X and SG-1000 games and `.7z` archives launch through RetroArch |
 
 **SNES coprocessor firmware.** A few SNES cartridge chips contain a program ROM of their own.
 AruanNEX does not ship those images; dump them from your own cartridges and copy them into
@@ -147,12 +148,20 @@ Cartridge dumps that already carry the firmware appended after the game data wor
 separate file. SuperFX, SA-1, S-DD1, SPC7110, OBC1 and S-RTC games need no firmware.
 
 In-game keys for the built-in cores: `F5` save state, `F7` load state, `F6` next slot,
-`F9` debug dump (written to `%TEMP%`), `Ctrl+R` reset (NES / SNES / N64 / GBA).
+`F9` debug dump (written to `%TEMP%`), `Ctrl+R` reset (NES / SNES / N64 / GBA / Genesis).
 Right-click the game picture in any section for its options, including **Shader** to switch the
 capture shader while playing.
 
 GBA controls: `X` / `Z` (or the gamepad's East / South buttons) = A / B, `Q` / `W` = L / R,
 `Enter` / `Backspace` = Start / Select, arrow keys or the d-pad to move.
+
+Genesis controls: `A` / `Z` / `X` (or the gamepad's West / South / East buttons) = A / B / C,
+`Q` / `S` / `W` (or the left shoulder / North / right shoulder buttons) = X / Y / Z,
+`Enter` = Start, `Backspace` (or the gamepad's Select / Back) = Mode, arrow keys or the d-pad to
+move. A 6-button pad is plugged in by default; right-click the game → **Controller** switches to a
+3-button pad for the few early games that misread the extra buttons, and **Region** runs the game
+as an NTSC-U, NTSC-J or PAL console (Auto follows the cartridge header). Both choices are kept per
+game.
 
 N64 controls: the arrow keys or the gamepad's left stick move the analog stick; `Z` / `A` = A / B,
 `E` (or the left trigger) = Z, `Q` / `W` = L / R, `Enter` = Start, `I` `J` `K` `L` or the right

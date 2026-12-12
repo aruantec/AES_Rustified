@@ -149,6 +149,7 @@ version = "0.1.1"
 dependencies = [
  "aruanbx",
  "aruancpsx",
+ "aruangen",
  "aruannex",
  "aruanpsx",
  "bytemuck",
@@ -334,7 +335,7 @@ checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
 [[package]]
 name = "aruan-m68k"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#f1c0bd9609b97c6dabaf7fa674f486f8d786eed6"
+source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#26d14c7a09388ff544b63d0d1e8fdaa079812585"
 dependencies = [
  "aruan-snap",
 ]
@@ -342,7 +343,7 @@ dependencies = [
 [[package]]
 name = "aruan-sh2"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#f1c0bd9609b97c6dabaf7fa674f486f8d786eed6"
+source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#26d14c7a09388ff544b63d0d1e8fdaa079812585"
 dependencies = [
  "aruan-snap",
 ]
@@ -350,12 +351,12 @@ dependencies = [
 [[package]]
 name = "aruan-snap"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#f1c0bd9609b97c6dabaf7fa674f486f8d786eed6"
+source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#26d14c7a09388ff544b63d0d1e8fdaa079812585"
 
 [[package]]
 name = "aruan-sound"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#f1c0bd9609b97c6dabaf7fa674f486f8d786eed6"
+source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#26d14c7a09388ff544b63d0d1e8fdaa079812585"
 dependencies = [
  "aruan-snap",
 ]
@@ -363,7 +364,7 @@ dependencies = [
 [[package]]
 name = "aruan-z80"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#f1c0bd9609b97c6dabaf7fa674f486f8d786eed6"
+source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#26d14c7a09388ff544b63d0d1e8fdaa079812585"
 dependencies = [
  "aruan-snap",
 ]
@@ -376,7 +377,7 @@ source = "git+https://github.com/aruantec/AruanBX?branch=main#4cfaddc582f2827caa
 [[package]]
 name = "aruancpsx"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#f1c0bd9609b97c6dabaf7fa674f486f8d786eed6"
+source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#26d14c7a09388ff544b63d0d1e8fdaa079812585"
 dependencies = [
  "aruan-m68k",
  "aruan-sh2",
@@ -385,6 +386,17 @@ dependencies = [
  "aruan-z80",
  "crc32fast",
  "zip",
+]
+
+[[package]]
+name = "aruangen"
+version = "0.1.0"
+source = "git+https://github.com/aruantec/AES_GEN?branch=main#8a9b1c4065e519cfaf775a59d50cde55c6bac019"
+dependencies = [
+ "aruan-m68k",
+ "aruan-snap",
+ "aruan-z80",
+ "flate2",
 ]
 
 [[package]]

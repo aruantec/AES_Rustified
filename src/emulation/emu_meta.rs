@@ -5246,6 +5246,12 @@ pub struct RomMetaDoc {
     /// Embedded N64 core: port 1's accessory for this game
     /// (`n64::ACC_*`); `None` = the section default.
     pub n64_accessory: Option<u8>,
+    /// Embedded Mega Drive core: port 1 holds a 3-button pad
+    /// (`Some(false)`); `None` = the 6-button default.
+    pub md_six_button: Option<bool>,
+    /// Embedded Mega Drive core: console region (`genesis::REGION_*`,
+    /// 0 = Auto from the header).
+    pub md_region: u8,
     /// The cover sidecar was picked in the metadata editor — the auto
     /// fetch never replaces it.
     pub cover_manual: bool,
@@ -5374,6 +5380,35 @@ pub fn save_n64_accessory(rom: &Path, choice: Option<u8>) {
     let mut doc = load_meta(rom).unwrap_or_default();
     if doc.n64_accessory != choice {
         doc.n64_accessory = choice;
+        let _ = save_meta(rom, &doc);
+    }
+}
+
+/// Mega Drive pad type for the game: 6-button unless it was switched to
+/// a 3-button pad.
+pub fn md_six_button(rom: &Path) -> bool {
+    load_meta(rom).and_then(|m| m.md_six_button).unwrap_or(true)
+}
+
+pub fn save_md_six_button(rom: &Path, six: bool) {
+    let mut doc = load_meta(rom).unwrap_or_default();
+    // The default stays unstored.
+    let v = (!six).then_some(false);
+    if doc.md_six_button != v {
+        doc.md_six_button = v;
+        let _ = save_meta(rom, &doc);
+    }
+}
+
+/// Mega Drive console region choice for the game (`genesis::REGION_*`).
+pub fn md_region(rom: &Path) -> u8 {
+    load_meta(rom).map_or(0, |m| m.md_region.min(3))
+}
+
+pub fn save_md_region(rom: &Path, choice: u8) {
+    let mut doc = load_meta(rom).unwrap_or_default();
+    if doc.md_region != choice {
+        doc.md_region = choice;
         let _ = save_meta(rom, &doc);
     }
 }

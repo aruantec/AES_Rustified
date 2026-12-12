@@ -564,6 +564,8 @@ impl RomEditor {
             detected_rotation: prev.detected_rotation,
             screen_layout: prev.screen_layout,
             n64_accessory: prev.n64_accessory,
+            md_six_button: prev.md_six_button,
+            md_region: prev.md_region,
             cover_manual: cover_marked_manual(
                 cover.map(|c| c.data.as_slice()),
                 prev_cover.as_deref(),
@@ -1746,6 +1748,28 @@ mod tests {
         assert!(doc.user_edited);
         emu_meta::save_n64_accessory(&rom, None);
         assert_eq!(emu_meta::n64_accessory(&rom), None);
+    }
+
+    /// The Mega Drive pad type and region chosen in the capture menu
+    /// survive an editor save (the editor rebuilds the whole doc).
+    #[test]
+    fn editor_save_keeps_the_mega_drive_choices() {
+        let rom = std::env::temp_dir().join(format!("aes_editor_keeps_md_{}", std::process::id())).join("Sonic.md");
+        assert!(emu_meta::md_six_button(&rom), "6-button by default");
+        assert_eq!(emu_meta::md_region(&rom), crate::emulation::genesis::REGION_AUTO);
+        emu_meta::save_md_six_button(&rom, false);
+        emu_meta::save_md_region(&rom, crate::emulation::genesis::REGION_EUROPE);
+        let mut ed = RomEditor::new();
+        ed.path = rom.clone();
+        ed.title = "Sonic".into();
+        ed.save().unwrap();
+        let doc = emu_meta::load_meta(&rom).unwrap();
+        assert!(doc.user_edited);
+        assert!(!emu_meta::md_six_button(&rom));
+        assert_eq!(emu_meta::md_region(&rom), crate::emulation::genesis::REGION_EUROPE);
+        emu_meta::save_md_six_button(&rom, true);
+        assert_eq!(emu_meta::load_meta(&rom).unwrap().md_six_button, None, "the default is not stored");
+        assert!(emu_meta::md_six_button(&rom));
     }
 
     /// A cover picked in the editor is marked manual so the auto

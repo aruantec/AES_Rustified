@@ -77,6 +77,9 @@ aruannex = { git = "https://github.com/aruantec/AES_NEX", branch = "main" }
 # Built-in replacement BIOS images (AruanBX: AES-PSX); local builds use
 # the working checkout via the same ~/.cargo/config.toml `paths` override.
 aruanbx = { git = "https://github.com/aruantec/AruanBX", branch = "main" }
+# Embedded Mega Drive / Genesis core (AruanGEN); local builds use the
+# working checkout via the same ~/.cargo/config.toml `paths` override.
+aruangen = { git = "https://github.com/aruantec/AES_GEN", branch = "main" }
 
 # POSIX kill()/SIGSTOP/SIGCONT for session stop+pause on unix.
 [target.'cfg(unix)'.dependencies]
