@@ -431,15 +431,41 @@ fn switch_size_applied(size: Vec2, target: Vec2) -> bool {
 
 /// Whether the live window size may be mirrored into the current
 /// shell's settings slot. `since_switch` is the time since a mode
-/// switch applied its geometry (None = no switch pending): mirroring
-/// resumes once the window reaches the target size, or after 1.5 s —
-/// by then a different size is the compositor's real answer (clamped
-/// to a min size / screen), not a stale pre-switch one.
-fn size_mirror_ready(size: Vec2, target: Vec2, since_switch: Option<f32>) -> bool {
+/// switch applied its geometry (None = no switch pending), `from` the
+/// window size before it. Mirroring resumes once the window reaches
+/// the target size, or after 1.5 s at a size the compositor chose
+/// (clamped to a min size / screen). A window still at the OLD
+/// shell's size never counts: the resize was ignored (Wayland drops
+/// it while the window is maximized or tiled), and mirroring then
+/// wrote the old shell's size into the new slot — both modes ended
+/// up with one size. It resumes when the user resizes.
+fn size_mirror_ready(size: Vec2, target: Vec2, from: Vec2, since_switch: Option<f32>) -> bool {
     match since_switch {
         None => true,
-        Some(t) => switch_size_applied(size, target) || t >= 1.5,
+        Some(t) => {
+            switch_size_applied(size, target) || (t >= 1.5 && !switch_size_applied(size, from))
+        }
     }
+}
+
+/// Re-send the switch's resize: every 0.25 s for the first 3 s while
+/// the window lacks the target size. winit's Wayland backend drops a
+/// size request made while the last configure is maximized or tiled —
+/// the un-maximize sent in the same frame lands later, so the first
+/// request was lost and the window kept the other shell's size.
+fn switch_resend_due(size: Vec2, target: Vec2, since_switch: f32, since_sent: f32) -> bool {
+    !switch_size_applied(size, target) && since_switch < 3.0 && since_sent >= 0.25
+}
+
+/// A mode switch waiting for its geometry (see `size_mirror_ready`).
+struct SwitchSettle {
+    at: std::time::Instant,
+    /// The window size before the switch.
+    from: Vec2,
+    /// Last time the target size was sent.
+    sent: std::time::Instant,
+    /// The switch resized the window (not the Wayland subsurface).
+    resize: bool,
 }
 
 /// Launch geometry `(inner size, min size, position)`. The persisted
@@ -832,7 +858,7 @@ struct AesRustApp {
     /// When the last mode switch applied its geometry — the size mirror
     /// stays off until the window reaches the new shell's size (see
     /// `size_mirror_ready`).
-    switch_settle: Option<std::time::Instant>,
+    switch_settle: Option<SwitchSettle>,
     /// Wayland-only floating mini window (subsurface + private egui
     /// context). None on X11/Windows — they keep the resize path.
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -2900,10 +2926,25 @@ impl AesRustApp {
             } else {
                 Vec2::new(w.width.max(360.0), w.height.max(260.0))
             };
-            let since = self.switch_settle.map(|t| t.elapsed().as_secs_f32());
-            let ready = size_mirror_ready(cur_size, target, since);
+            let since = self.switch_settle.as_ref().map(|s| s.at.elapsed().as_secs_f32());
+            let from = self.switch_settle.as_ref().map_or(cur_size, |s| s.from);
+            let ready = size_mirror_ready(cur_size, target, from, since);
             if ready {
                 self.switch_settle = None;
+            } else if let Some(s) = &mut self.switch_settle {
+                if s.resize
+                    && switch_resend_due(
+                        cur_size,
+                        target,
+                        s.at.elapsed().as_secs_f32(),
+                        s.sent.elapsed().as_secs_f32(),
+                    )
+                {
+                    let min = if w.mini { mini::MIN_SIZE } else { Vec2::new(360.0, 260.0) };
+                    ui.ctx().send_viewport_cmd(ViewportCommand::MinInnerSize(min));
+                    ui.ctx().send_viewport_cmd(ViewportCommand::InnerSize(target));
+                    s.sent = std::time::Instant::now();
+                }
             }
             ready
         };
@@ -3627,6 +3668,11 @@ impl AesRustApp {
         if let Some(sw) = &mut self.mode_switch {
             let t = sw.at.elapsed().as_secs_f32();
             if !sw.swapped && t >= SWITCH_OUT {
+                let from = ui
+                    .ctx()
+                    .input(|i| i.viewport().inner_rect)
+                    .map(|r| r.size())
+                    .unwrap_or_else(|| ui.ctx().content_rect().size());
                 // On Wayland the flip swaps surfaces (ghost parent ⇄
                 // floating mini); elsewhere it's a window resize.
                 #[cfg(all(unix, not(target_os = "macos")))]
@@ -3642,7 +3688,13 @@ impl AesRustApp {
                     apply_window_mode(ui.ctx(), settings, &mut self.centered);
                 }
                 sw.swapped = true;
-                self.switch_settle = Some(std::time::Instant::now());
+                let now = std::time::Instant::now();
+                self.switch_settle = Some(SwitchSettle {
+                    at: now,
+                    from,
+                    sent: now,
+                    resize: !via_subsurface,
+                });
             }
             // Smoothstep on both halves — the veil eases in, sits at
             // black for the geometry swap, and eases back out.
@@ -10600,13 +10652,39 @@ mod tests {
         let normal = Vec2::new(1600.0, 1000.0);
         let mini = Vec2::new(420.0, 560.0);
         // Just switched to mini, window still normal-sized: hold.
-        assert!(!size_mirror_ready(normal, mini, Some(0.6)));
+        assert!(!size_mirror_ready(normal, mini, normal, Some(0.6)));
         // Resize landed: mirror again.
-        assert!(size_mirror_ready(mini, mini, Some(0.7)));
+        assert!(size_mirror_ready(mini, mini, normal, Some(0.7)));
         // Compositor settled on another size: accept it eventually.
-        assert!(size_mirror_ready(Vec2::new(500.0, 560.0), mini, Some(1.6)));
+        assert!(size_mirror_ready(Vec2::new(500.0, 560.0), mini, normal, Some(1.6)));
         // No switch pending: user resizes always persist.
-        assert!(size_mirror_ready(Vec2::new(900.0, 700.0), normal, None));
+        assert!(size_mirror_ready(Vec2::new(900.0, 700.0), normal, normal, None));
+    }
+
+    /// Linux report (KDE/Wayland): the compositor ignored the switch's
+    /// resize, and after 1.5 s the mirror wrote the old shell's size
+    /// into the new slot — mini and full then shared one size. A window
+    /// still at the old size is never mirrored, however long it waits;
+    /// a size the user drags to is.
+    #[test]
+    fn ignored_switch_resize_keeps_both_slots() {
+        let normal = Vec2::new(1600.0, 1000.0);
+        let mini = Vec2::new(420.0, 560.0);
+        assert!(!size_mirror_ready(mini, normal, mini, Some(1.6)));
+        assert!(!size_mirror_ready(mini, normal, mini, Some(60.0)));
+        assert!(size_mirror_ready(Vec2::new(1200.0, 800.0), normal, mini, Some(60.0)));
+    }
+
+    /// The lost resize is sent again until the window has the target
+    /// size (winit drops it while the window is maximized or tiled).
+    #[test]
+    fn switch_resize_is_resent_until_applied() {
+        let normal = Vec2::new(1600.0, 1000.0);
+        let mini = Vec2::new(420.0, 560.0);
+        assert!(switch_resend_due(mini, normal, 0.5, 0.3));
+        assert!(!switch_resend_due(mini, normal, 0.5, 0.1), "paced");
+        assert!(!switch_resend_due(normal, normal, 0.5, 0.3), "applied");
+        assert!(!switch_resend_due(mini, normal, 3.5, 0.3), "gives up");
     }
 
     /// The switch veil lifts only once the window has the target size
